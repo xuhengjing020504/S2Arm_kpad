@@ -13,7 +13,9 @@
 #define main replay_fixture_main
 #define nvn_plat_flag fixture_plat_flag
 #define nvn_plat_log fixture_plat_log
+#define plat_now_ns fixture_plat_now_ns
 #include "t_nvn_replay.c"
+#undef plat_now_ns
 #undef nvn_plat_log
 #undef nvn_plat_flag
 #undef main
@@ -33,8 +35,8 @@ int nvn_plat_flag(const char *name, int dflt) {
     return fixture_plat_flag(name, dflt);
 }
 // 抓「分时」里要比对的几行（INFO 级；每个前缀留最后一条）
-enum { L_DRAW, L_PASS, L_RES, L_NOTE, L_N };
-static const char *const k_line_prefix[L_N] = {"分时（绘制各步，每帧毫秒）：", "分时（开通道与取管线细分，每帧毫秒）：", "分时（贴图解析，每帧）：", "分时（计时抽样）："};
+enum { L_DRAW, L_PASS, L_RES, L_NOTE, L_GAP, L_N };
+static const char *const k_line_prefix[L_N] = {"分时（绘制各步，每帧毫秒）：", "分时（开通道与取管线细分，每帧毫秒）：", "分时（贴图解析，每帧）：", "分时（计时抽样）：", "分时（帧间隔）："};
 static char g_line[L_N][1400];
 void nvn_plat_log(int level, const char *cls, const char *text) {
     if (level == NVN_PLAT_LOG_INFO) for (int i = 0; i < L_N; i++) if (!strncmp(text, k_line_prefix[i], strlen(k_line_prefix[i]))) { snprintf(g_line[i], sizeof g_line[i], "%s", text); break; }
@@ -61,6 +63,13 @@ static void clk_end(void) { g_clk_fake = 0; }
 #else
 #define HAVE_FAKE_CLOCK 0
 #endif
+
+uint64_t plat_now_ns(void) {
+#if HAVE_FAKE_CLOCK
+    if (g_clk_fake) return g_clk_ns;
+#endif
+    return fixture_plat_now_ns();
+}
 
 #if HAVE_FAKE_CLOCK
 // 最小程序：没有绑定项（同 t_nvn_res.c 的 res_prog_min）
@@ -236,6 +245,33 @@ static void t_tm_lines(void) {
     CHECK(strstr(samp[L_NOTE], "每 4 帧完整计 1 帧，本窗口计了 4 帧") != NULL);       // 抽样：第 4、8、12、16 帧
     if (getenv("T_NVN_TM_VERBOSE")) { printf("  [全量] %s\n  [抽样] %s\n  [说明] %s\n", full[L_DRAW], samp[L_DRAW], samp[L_NOTE]); }
 }
+
+// 16.7、33.3、5550.2 ms 三个间隔：长帧结束时已超过 5 秒窗口，应该计入当次汇总。
+// 下一窗口由 50 个 100 ms 间隔组成，最长值不继承前面的长帧。
+static void t_present_gap_window(void) {
+    pass_fresh(); rp_present_reset(); g_acq_i = 0; memset(g_acq_script, 0, sizeof g_acq_script);
+    tex_t t = mk_tex(953, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    rp_present_set_surface(&g_fake_surf, 120);
+    const uint64_t old_step = g_clk_step;
+    g_clk_step = 0; clk_begin(); g_line[L_GAP][0] = 0;
+    nvn_be_present(&t, 0, NULL);
+    const uint64_t gaps[] = {16700000, 33300000, 5550200000ull};
+    for (size_t i = 0; i < sizeof gaps / sizeof *gaps; i++) {
+        g_clk_ns += gaps[i];
+        nvn_be_present(&t, 0, NULL);
+    }
+    printf("  [窗口一] %s\n", g_line[L_GAP]);
+    CHECK(strstr(g_line[L_GAP], "p50 33.0 毫秒、p99 ≥255.0 毫秒、最长 5550.2 毫秒、超过 33 毫秒 1 帧"));
+    g_line[L_GAP][0] = 0;
+    for (int i = 0; i < 50; i++) {
+        g_clk_ns += 100000000;
+        nvn_be_present(&t, 0, NULL);
+    }
+    printf("  [窗口二] %s\n", g_line[L_GAP]);
+    CHECK(strstr(g_line[L_GAP], "p50 100.0 毫秒、p99 100.0 毫秒、最长 100.0 毫秒、超过 33 毫秒 50 帧"));
+    clk_end(); g_clk_step = old_step;
+    nvn_be_tex_release(&t); pass_fresh(); rp_present_reset();
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -244,6 +280,7 @@ int main(int argc, char **argv) {
     t_tm_frames();
 #if HAVE_FAKE_CLOCK
     t_tm_gating();
+    t_present_gap_window();
     t_tm_lines();
 #endif
     printf("t_nvn_tm：%d 项检查，%d 项红%s\n", g_checks, g_fail, HAVE_FAKE_CLOCK ? "" : "（本平台没有假时钟：取时钟次数与读数两类断言跳过）");

@@ -2240,8 +2240,6 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
                     if (!n) t_first = b;
                     if (last_end && b > last_end) gap += b - last_end;
                     last_end = e; n++; sum += d; if (d > mx) mx = d;
-                    if (nvn_vk_frame_log_gpu_segment) nvn_vk_frame_log_gpu_segment(d);
-                    if (s2a_adpf_gpu_segment) s2a_adpf_gpu_segment(d);
                     {   // 逐通道：按尺寸归拢（同尺寸的算一类），每 400 段报耗时最多的 6 类
                         static struct { uint32_t key, n, draws, ds, n1; uint64_t ns, ns1; } bk[48]; static int nbk;
                         static uint64_t pts[2 * TS_PASS_MAX];
@@ -2306,6 +2304,12 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
         pthread_cond_broadcast(&g_cv);
         pthread_mutex_unlock(&g_mu);
     } else {
+        // 帧日志和 ADPF 与完成回调共用已核验的 GPU 时长，缺省两槽查询也有读数。
+        // 在呈现段结帧前按段累加，失败段与内部呈现段不参与。
+        if (s->cmd && s->cmd->gt_ok) {
+            if (nvn_vk_frame_log_gpu_segment) nvn_vk_frame_log_gpu_segment(s->cmd->gt_ns);
+            if (s2a_adpf_gpu_segment) s2a_adpf_gpu_segment(s->cmd->gt_ns);
+        }
         // 发布顺序：先 done（核心回写），done 返回后才推进已完成值。
         segment_done(s, NVN_GPU_DONE_OK, NVN_GPU_OK, NULL);
         pthread_mutex_lock(&g_mu);
@@ -7042,6 +7046,7 @@ static int write_binds(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, 
             if (b->u.view->p16_remap) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "IMAGE 绑定：16 位打包格式 0x%x 在本设备走退回格式，不能当存储图像", b->u.view->nvn_format); return -1; }
             memset(im, 0, sizeof *im);
             im->imageView = view_image_form(b->u.view);   // 带通道映射的视图不能当存储图像用：另建恒等形态
+            if (!im->imageView) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "IMAGE 绑定：无法创建恒等通道视图"); return -1; }
             im->imageLayout = VK_IMAGE_LAYOUT_GENERAL;   // 存储图像一律 GENERAL（Vulkan 要求），迁移见 prepare_bind_layouts
             w->pImageInfo = im;
             break;

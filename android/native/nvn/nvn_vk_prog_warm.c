@@ -557,7 +557,7 @@ int nvk_prog_warm_load(void) {
         s.rec.stage_mask = get_u32(e + 32);
         memcpy(s.rec.keys, e + REC_KEYS, sizeof s.rec.keys);
         s.rec.c1_ok = e[REC_C1_OK];
-        s.rec.lp_ok = e[REC_LP_OK];   // 2 = 按含「存储缓冲不对齐」的规则判可用；旧清单里的 1 当不可用
+        s.rec.lp_ok = e[REC_LP_OK];   // 可用值与兼容口径见 nvk_prog_rec.lp_ok。
         s.rec.lp_ssbo_window = e[REC_LP_SSBO_WINDOW];   // 旧 v3 的保留字节为 0。
         for (int st = 0; st < NVK_PROG_REC_STAGES; st++) {
             if (!(s.rec.c1_ok & (1u << st))) continue;

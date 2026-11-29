@@ -6015,11 +6015,13 @@ static void t_compute_image_class(void) {
     CHECK(ok && v && v->has_v && v->v.set_target && v->v.target == NVN_TEXTURE_TARGET_2D_ARRAY && v->v.set_layers && v->v.nlayers == 6);
     v = img_class_view(5, 1, 0, tarr, &ok);
     CHECK(ok && v && v->has_v && v->v.set_target && v->v.target == NVN_TEXTURE_TARGET_2D_ARRAY && v->v.set_layers && v->v.nlayers == 6 && v->v.set_format && v->v.format == NVN_FORMAT_RG32UI);
-    tex_t cubes = cube; cubes.serial = 674; cubes.d.target = NVN_TEXTURE_TARGET_CUBEMAP_ARRAY; cubes.d.depth = 12; nvn_tex_layout(&cubes.d, &cubes.L);
-    view_t sub = {0}; sub.set_layers = 1; sub.min_layer = 6; sub.nlayers = 6; sub.set_levels = 1; sub.base_level = 0; sub.nlevels = 1;
+    tex_t cubes = cube; cubes.serial = 674; cubes.d.target = NVN_TEXTURE_TARGET_CUBEMAP_ARRAY; cubes.d.depth = 12; cubes.d.levels = 3;
+    nvn_tex_layout(&cubes.d, &cubes.L);
+    view_t sub = {.set_layers = 1, .min_layer = 6, .nlayers = 6, .set_levels = 1, .base_level = 1, .nlevels = 2};
     nvn_be_reg_tex(6, &cubes, &sub);
     v = img_class_view(6, 1, 0, tarr, &ok);
-    CHECK(ok && v && v->v.target == NVN_TEXTURE_TARGET_2D_ARRAY && v->v.min_layer == 6 && v->v.nlayers == 6 && v->v.set_levels && v->v.nlevels == 1 && v->v.format == NVN_FORMAT_RG32UI);
+    CHECK(ok && v && v->v.target == NVN_TEXTURE_TARGET_2D_ARRAY && v->v.min_layer == 6 && v->v.nlayers == 6 &&
+          v->v.set_levels && v->v.base_level == 1 && v->v.nlevels == 1 && v->v.format == NVN_FORMAT_RG32UI);
     tex_t volume = cube; volume.serial = 675; volume.d.target = NVN_TEXTURE_TARGET_3D; volume.d.depth = 4; nvn_tex_layout(&volume.d, &volume.L);
     nvn_be_reg_tex(7, &volume, NULL);
     uint64_t bad_type = nvn_unimpl_count("draw", "compute_image_decl_type_mismatch");
@@ -6153,9 +6155,37 @@ static void t_compute_image(void) {
     nvn_be_reg_tex(6, &fresh, &v); rp_S.img[5][2] = 6;
     rp_dispatch(&g_fake_cmd, &dp, NULL); CHECK(g_ndisp == n + 3); // 原图支持storage，重解释视图不支持。
     v.set_format = 0; v.set_swizzle = 1; v.swz[0] = 4; v.swz[1] = 3; v.swz[2] = 2; v.swz[3] = 5;
-    nvn_be_reg_tex(6, &fresh, &v); rp_dispatch(&g_fake_cmd, &dp, NULL); CHECK(g_ndisp == n + 3);
-    fresh.serial = 662; fresh.d.levels = 2; nvn_tex_layout(&fresh.d, &fresh.L);
-    nvn_be_reg_tex(6, &fresh, NULL); rp_dispatch(&g_fake_cmd, &dp, NULL); CHECK(g_ndisp == n + 3);
+    nvn_be_reg_tex(6, &fresh, &v);
+    nvn_gpu_view sample = rp_view_by_id(6, &g_fake_cmd, NULL);
+    int ok = 0;
+    const struct nvn_gpu_view_s *bound = img_class_view(6, 0, 0, NVN_TEXTURE_TARGET_2D + 1, &ok);
+    CHECK(ok && bound == sample && sample->v.set_swizzle && sample->v.swz[0] == 4);
+    tex_t swizzled = mk_tex(680, 0x10000, NVN_FORMAT_RGBA8, 8, 8, 1, NVN_TEXTURE_FLAGS_IMAGE);
+    swizzled.set_swz = 1;
+    swizzled.swz = 4 | 3 << 3 | 2 << 6 | 5 << 9;
+    nvn_be_reg_tex(6, &swizzled, NULL);
+    bound = img_class_view(6, 0, 0, NVN_TEXTURE_TARGET_2D + 1, &ok);
+    CHECK(ok && bound && bound->of->d.swz == swizzled.swz);
+    tex_t mip = mk_tex(662, 0xc000, NVN_FORMAT_RGBA8, 8, 8, 3, NVN_TEXTURE_FLAGS_IMAGE);
+    nvn_be_reg_tex(6, &mip, NULL);
+    sample = rp_view_by_id(6, &g_fake_cmd, NULL);
+    bound = img_class_view(6, 0, 0, NVN_TEXTURE_TARGET_2D + 1, &ok);
+    CHECK(ok && bound && bound != sample && bound->of == sample->of && !sample->has_v &&
+          bound->v.set_levels && bound->v.base_level == 0 && bound->v.nlevels == 1);
+    v.set_levels = 1; v.base_level = 1; v.nlevels = 2;
+    nvn_be_reg_tex(6, &mip, &v);
+    sample = rp_view_by_id(6, &g_fake_cmd, NULL);
+    bound = img_class_view(6, 0, 0, NVN_TEXTURE_TARGET_2D + 1, &ok);
+    CHECK(ok && bound && bound != sample && bound->of == sample->of && sample->v.nlevels == 2 &&
+          bound->v.set_levels && bound->v.base_level == 1 && bound->v.nlevels == 1);
+    int creates = g_view_creates;
+    const struct nvn_gpu_view_s *again = img_class_view(6, 0, 0, NVN_TEXTURE_TARGET_2D + 1, &ok);
+    CHECK(ok && again == bound && g_view_creates == creates);
+    v.nlevels = 3;   // 视图的原范围越界，即使基准级本身存在也拒绝。
+    nvn_be_reg_tex(6, &mip, &v);
+    uint64_t bad_view = nvn_unimpl_count("draw", "compute_image_view_unsupported");
+    bound = img_class_view(6, 0, 0, NVN_TEXTURE_TARGET_2D + 1, &ok);
+    CHECK(!ok && !bound && nvn_unimpl_count("draw", "compute_image_view_unsupported") == bad_view + 1);
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); pass_fresh();
 }
 

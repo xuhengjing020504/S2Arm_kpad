@@ -5002,7 +5002,7 @@ static void c60c_unknown_image_tbuf_read(const char *dir) {
     free(blob);
 }
 
-// C61：IMAGE（storage image）。uimage2D r32ui 4x4 imageStore(x,y)=x+4y+1 → 1..16。
+// C61：从带通道映射的视图绑定 IMAGE。写入必须用恒等映射，且只改视图选中的 mip 1。
 static void c61_storage_image(const char *dir) {
     nvn_gpu_layout_ent ce;
     memset(&ce, 0, sizeof ce);
@@ -5015,28 +5015,42 @@ static void c61_storage_image(const char *dir) {
     nvn_gpu_pipe cp = mk_cpipe(dir, "img.comp", &cl, &sh);
     CHECK(cp != NULL, "C61 cpipe 为空");
     if (!cp) return;
-    nvn_gpu_tex t = make_tex(4, 4, NVN_FORMAT_R32UI, NVN_GPU_TEX_STORAGE | NVN_GPU_TEX_SAMPLED);
-    nvn_gpu_view v = make_view(t);
-    nvn_gpu_buf rb = make_buf(16 * 4, NVN_GPU_MEM_SHARED, NULL);
-    const uint32_t zeros[16] = {0};
+    const nvn_gpu_tex_desc desc = {.d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_R32UI,
+                                        .width = 8, .height = 8, .depth = 1, .levels = 2},
+                                   .usage = NVN_GPU_TEX_STORAGE | NVN_GPU_TEX_SAMPLED};
+    const view_t image_view = {.set_levels = 1, .base_level = 1, .nlevels = 1,
+                               .set_swizzle = 1, .swz = {0, 3, 4, 5}};
+    nvn_gpu_err e = {0};
+    nvn_gpu_tex t = NULL;
+    nvn_gpu_view v = NULL;
+    CHECK(OK(nvn_gpu_tex_create(&desc, &t, &e)) && t, "C61 texture: %s", e.why);
+    if (t) CHECK(OK(nvn_gpu_view_create(t, &image_view, &v, &e)) && v, "C61 view: %s", e.why);
+    if (!v) {
+        nvn_gpu_tex_release(t);
+        nvn_gpu_shader_release(sh);
+        return;
+    }
+    const uint32_t zeros[64] = {0};
+    nvn_gpu_buf rb = make_buf(sizeof zeros + 16 * 4, NVN_GPU_MEM_SHARED, NULL);
     nvn_gpu_cmd c = begin_cmd();
-    nvn_gpu_tex_upload(c, t, 0, 0, NULL, zeros, 16, 64);   // 上传后贴图落到 GENERAL，可进存储用途
+    nvn_gpu_tex_upload(c, t, 0, 0, NULL, zeros, 32, sizeof zeros);
+    nvn_gpu_tex_upload(c, t, 1, 0, NULL, zeros, 16, 64);
     nvn_gpu_set_pipe(c, cp);
     nvn_gpu_binding b;
     memset(&b, 0, sizeof b);
     b.ent = 0; b.cls = NVN_GPU_RES_IMAGE; b.u.view = v;
     nvn_gpu_bind(c, NVN_GPU_SH_CS, &b, 1);
     nvn_gpu_dispatch(c, cp, 1, 1, 1, NULL, 0);
-    nvn_gpu_copy_tex_buf(c, t, 0, 0, NULL, rb, 0, 16, 64);
-    nvn_gpu_err e;
+    nvn_gpu_copy_tex_buf(c, t, 0, 0, NULL, rb, 0, 32, sizeof zeros);
+    nvn_gpu_copy_tex_buf(c, t, 1, 0, NULL, rb, sizeof zeros, 16, 64);
     nvn_gpu_rc r = nvn_gpu_cmd_commit(c, 108, on_done, NULL, &e);
     CHECK(OK(r), "C61 commit：%d %s", r.code, e.why);
     r = nvn_gpu_fence_wait(108, 5000000000ull, &e);
     CHECK(OK(r), "C61 wait：%d %s", r.code, e.why);
     const uint32_t *rd = (const uint32_t *)buf_cpu(rb);
     int bad = 0;
-    for (int i = 0; i < 16; i++) if (rd[i] != (uint32_t)i + 1) bad++;
-    CHECK(bad == 0, "C61 imageStore 读回错 %d 项（首项 %u）", bad, rd[0]);
+    for (int i = 0; i < 16; i++) if (rd[64 + i] != (uint32_t)i + 1) bad++;
+    CHECK(bad == 0 && !memcmp(rd, zeros, sizeof zeros), "C61 mip1 写入不符 %d 项、mip0 仍为零 %d", bad, !memcmp(rd, zeros, sizeof zeros));
     nvn_gpu_view_release(v); nvn_gpu_tex_release(t);
     nvn_gpu_buf_release(rb, NULL, NULL);
     nvn_gpu_shader_release(sh);

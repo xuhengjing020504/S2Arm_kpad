@@ -99,15 +99,20 @@ static int bc_wait(nvn_gpu_cmd c, uint64_t signal) {
 // CPU 解码给出编码字节。用原生 sRGB 图采样已知的 256 个码值作参考，隔离驱动的 sRGB 近似，
 // 保持解码像素的码值逐个可区分（放宽浮点容差会把较暗的相邻码值合并）。
 static int bc_srgb_reference(nvn_gpu_pipe pipe, nvn_gpu_samp samp, float srgb[SRGB_CODES][4], uint64_t signal) {
-    nvn_gpu_tex t = make_tex_3d_levels(16, 16, 1, 1, NVN_FORMAT_RGBA8_SRGB, NVN_GPU_TEX_SAMPLED);
+    nvn_gpu_tex t = make_tex_3d_levels(16, 16, 1, 2, NVN_FORMAT_RGBA8_SRGB, NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_RENDER);
     nvn_gpu_view v = NULL;
     nvn_gpu_buf pixels = NULL;
     int ok = 0;
     if (!t) return 0;
-    const view_t view = {.set_target = 1, .target = NVN_TEXTURE_TARGET_3D};
     nvn_gpu_err e = {0};
-    CHECK(OK(nvn_gpu_view_create(t, &view, &v, &e)) && v, "BC3D native sRGB view: %s", e.why);
+    CHECK(OK(nvn_gpu_view_create(t, NULL, &v, &e)) && v, "BC3D native sRGB depth-one 3D view: %s", e.why);
     if (!v) goto done;
+    const view_t slice_desc = {.set_levels = 1, .base_level = 1, .nlevels = 1, .set_layers = 1, .nlayers = 1,
+                              .set_target = 1, .target = NVN_TEXTURE_TARGET_2D};
+    nvn_gpu_view slice = NULL;
+    CHECK(OK(nvn_gpu_view_create_color_attachment(t, &slice_desc, &slice, &e)) && slice,
+          "BC3D native sRGB depth-one 2D attachment at mip 1: %s", e.why);
+    nvn_gpu_view_release(slice);
     uint8_t ramp[SRGB_CODES][4];
     for (unsigned i = 0; i < SRGB_CODES; i++) memset(ramp[i], (int)i, sizeof ramp[i]);
     pixels = make_buf(SRGB_CODES * 4 * sizeof(float), NVN_GPU_MEM_SHARED, NULL);

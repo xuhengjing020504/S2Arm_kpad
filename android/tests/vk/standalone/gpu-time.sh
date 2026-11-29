@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
 # 逐帧 GPU 时间（#48 P8）：真后端每段首尾时间戳 → 回放层按帧累计（rp_gpu_time.h）。lavapipe + VVL + SyncVal，DQ=0/1：
-#   on：每段 DURATION > 0、每帧读数 > 0；no-ts（假设备能力：队列 timestampValidBits = 0）/ off（开关 nvk_gpu_time=0）：每段 NONE、每帧 -1；
+#   on / detail：每段 DURATION > 0，帧日志与 ADPF 各收到一次同样的读数，每帧读数 > 0；
+#   no-ts（假设备能力：队列 timestampValidBits = 0）/ off（开关 nvk_gpu_time=0）：每段 NONE、每帧 -1；失败段不报；
 #   withdraw（负对照）：开关关着却按 on 验收，必须报红。
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
@@ -50,7 +51,7 @@ SETTINGS
 export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
 
 for dq in 0 1; do
-    for mode in on no-ts off; do
+    for mode in on detail no-ts off; do
         log="$out/${mode}-dq${dq}.log"
         timeout 60 "$out/test" "$out/shaders" "$mode" "$dq" > "$log" 2>&1 || { cat "$log"; exit 1; }
         if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then cat "$log"; exit 1; fi

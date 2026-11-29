@@ -118,12 +118,14 @@ static uint8_t gs_keys[6][8], gs_stages[6], gs_keys_ok;
 #define CHECK(c, ...) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL: "); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
 
 static int fixture_ssbo_window = -1;
+static int fixture_origin_independent = -1;
 void nvn_plat_safepoint(void) {}
 // 宿主夹具没有跨局缓存目录：程序预热清单不落盘（nvk_prog_warm 只读平台目录，不读环境变量）。
 const char *nvn_plat_dir(int which) { return which == NVN_PLAT_DIR_CACHE ? getenv("S2A_PW_TEST_DIR") : NULL; }
 static int fixture_warm_nowindow, fixture_warm_capture, fixture_no_libpack;
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_libpack_ssbo_window") && fixture_ssbo_window >= 0) return fixture_ssbo_window;
+    if (!strcmp(name, "nvk_libpack_origin_independent") && fixture_origin_independent >= 0) return fixture_origin_independent;
     if (!strcmp(name, "no_libpack") && fixture_no_libpack) return 1;
     if (!strcmp(name, "nvk_warm_capture")) return fixture_warm_capture;
     if (!strcmp(name, "nvk_warm_nowindow")) return fixture_warm_nowindow;
@@ -1899,12 +1901,14 @@ static void compute_ubo_const_sampler_test(void) {
 static void lp_put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static void lp_put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 static int lp_write(const char *dir, uint64_t key[], const uint8_t kind[], const uint8_t *data[], const size_t len[], int n) {
+    enum { RECORD_CAPACITY = 32 };
+    if (n < 0 || n > RECORD_CAPACITY) return -1;
     char path[640]; snprintf(path, sizeof path, "%s/lib.000.pak", dir);   // 调用方的 dir 最长 599 字节，加 "/lib.000.pak" 含结尾 0 要 612 字节；600 会被 -Werror=format-truncation 拦在编译（#1701）
     FILE *f = fopen(path, "wb"); if (!f) return -1;
-    uint64_t off[16], at = 0;
+    uint64_t off[RECORD_CAPACITY], at = 0;
     for (int i = 0; i < n; i++) { off[i] = at; fwrite(data[i], 1, len[i], f); at += len[i]; }
     fclose(f);
-    uint8_t idx[48 + 16 + 24 * 16]; memset(idx, 0, sizeof idx);
+    uint8_t idx[48 + 16 + 24 * RECORD_CAPACITY]; memset(idx, 0, sizeof idx);
     memcpy(idx, "S2ALIB\0\0", 8); lp_put32(idx + 8, 1); lp_put32(idx + 12, (uint32_t)n); lp_put32(idx + 16, 1);
     memcpy(idx + 24, DMSH_CHAIN, 12); lp_put64(idx + 48, at);
     for (int i = 0; i < n; i++) {   // 调用方已按 (键, 种类) 升序给
@@ -2761,6 +2765,7 @@ static int lp_gate_test(void) {
     extern void nvk_shader_test_gate_probe_line(char *out, size_t n);
     extern void nvk_shader_test_ssbo_line(char *out, size_t n);
     fake_depth_clip = 0; fixture_depth_zero = 1; fixture_origin_lower_left = 0; fake_geometry_enabled = 1;
+    fixture_origin_independent = 0;   // 原状态闸与读数合同仍要在关闭档通过。
     fixture_used_slots = 1;   // 开关缺省关之后，整张用例表按「调试包设了 nvk_lp_used_slots=1」跑；只有「属性没设」「显式设 0」两行改成读缺省 / 读 0
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
     gate_alpha0 = rp_S.color.alpha_func; gate_src0 = rp_S.blend[0].src_rgb;
@@ -2769,6 +2774,10 @@ static int lp_gate_test(void) {
     memcpy(gate_key_fs, k[1], 8); gs_source(1, 1, gate_key_fsjson);   // 库里只有 json 的 FS 键：变体 1 的片元来源
     gs_source(0, 2, gate_key_vssb); gs_source(1, 2, gate_key_fssb);   // 库里有、真用到存储缓冲槽的 VS / FS 键：变体 2（顶点槽 3 / 片元槽 0）
     gs_source(1, 3, gate_key_fspsb);   // 库里有、_b.spv 带按地址访问内存的能力的 FS 键：变体 3
+    uint8_t key_fragcoord[8], key_fragcoord_member[8], key_fragcoord_reflection[8];
+    gs_source(1, 4, key_fragcoord);
+    gs_source(1, 5, key_fragcoord_member);
+    gs_source(1, 6, key_fragcoord_reflection);
     memset(&gs_program, 0, sizeof gs_program); gs_program.magic = MAGIC('P','R','O','G'); gs_program.serial = 101; gs_program.nstage = 3;
     memset(gs_stages, 0xff, sizeof gs_stages); memset(gs_keys, 0, sizeof gs_keys);
     for (unsigned i = 0; i < 3; i++) { gs_stages[i] = (uint8_t)i; memcpy(gs_keys[i], k[i], 8); }
@@ -2785,30 +2794,46 @@ static int lp_gate_test(void) {
     snprintf(dir, sizeof dir, "%s/shaders/direct/b-%s-vk", root, DMSH_CHAIN); mkdir(dir, 0700);
     static const uint32_t spv0[5] = {0x07230203u, 0x00010300u, 0, 1, 0};
     static const uint32_t spv_psb[7] = {0x07230203u, 0x00010300u, 0, 1, 0, 0x00020011u, 5347u};   // 头 + OpCapability PhysicalStorageBufferAddresses
+    static const uint32_t spv_fragcoord[] = {0x07230203u, 0x00010300u, 0, 2, 0, 0x00040047u, 1, 11, 15};   // OpDecorate %1 BuiltIn FragCoord
+    static const uint32_t spv_fragcoord_member[] = {0x07230203u, 0x00010300u, 0, 2, 0, 0x00050048u, 1, 0, 11, 15};   // OpMemberDecorate %1 0 BuiltIn FragCoord
     char hx[2][17]; for (int st = 0; st < 2; st++) for (int b = 0; b < 8; b++) snprintf(hx[st] + 2 * b, 3, "%02x", k[st][b]);
     char hxj[17]; for (int b = 0; b < 8; b++) snprintf(hxj + 2 * b, 3, "%02x", gate_key_fsjson[b]);
     char hxvsb[17], hxfsb[17], hxfpsb[17];
     for (int b = 0; b < 8; b++) { snprintf(hxvsb + 2 * b, 3, "%02x", gate_key_vssb[b]); snprintf(hxfsb + 2 * b, 3, "%02x", gate_key_fssb[b]); snprintf(hxfpsb + 2 * b, 3, "%02x", gate_key_fspsb[b]); }
-    char jvs[160], jfs[160], jfj[160], jvsb[320], jfsb[320], jfpsb[160];
+    char jvs[160], jfs[160], jfj[160], jvsb[320], jfsb[320], jfpsb[160], fragcoord_json[3][160];
+    const uint8_t *const variants[] = {key_fragcoord, key_fragcoord_member, key_fragcoord_reflection};
+    for (int variant = 0; variant < 3; variant++) {
+        char hex[17];
+        for (int b = 0; b < 8; b++) snprintf(hex + 2 * b, 3, "%02x", variants[variant][b]);
+        snprintf(fragcoord_json[variant], sizeof fragcoord_json[variant], "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":[]%s}",
+                 hex, variant == 2 ? ",\"frag_coord\":true" : "");
+    }
     snprintf(jfpsb, sizeof jfpsb, "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":[]}", hxfpsb);   // 绑定表里一个存储槽也没有；存储访问全靠地址
     snprintf(jvs, sizeof jvs, "{\"stage\":\"vs\",\"dm_ctl\":\"%s\",\"bindings\":[]}", hx[0]);
     snprintf(jfs, sizeof jfs, "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":[]}", hx[1]);
     snprintf(jfj, sizeof jfj, "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":[]}", hxj);
     snprintf(jvsb, sizeof jvsb, "{\"stage\":\"vs\",\"dm_ctl\":\"%s\",\"bindings\":[{\"msl_name\":\"vp_s0\",\"kind\":\"sbuf\",\"index\":0,\"reg\":3,\"rw\":true,\"arg_id\":0}]}", hxvsb);   // 顶点段用存储槽 3
     snprintf(jfsb, sizeof jfsb, "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":[{\"msl_name\":\"fp_s0\",\"kind\":\"sbuf\",\"index\":0,\"reg\":0,\"rw\":true,\"arg_id\":0}]}", hxfsb);   // 片元段用存储槽 0
-    struct { uint64_t key; uint8_t kind; const uint8_t *d; size_t n; } rec[11] = {
+    enum { REC_COUNT = 17 };
+    struct { uint64_t key; uint8_t kind; const uint8_t *d; size_t n; } rec[REC_COUNT] = {
         {lp_key(k[0]), 1, (const uint8_t *)jvs, strlen(jvs)}, {lp_key(k[0]), 52, (const uint8_t *)spv0, sizeof spv0},
         {lp_key(k[1]), 1, (const uint8_t *)jfs, strlen(jfs)}, {lp_key(k[1]), 52, (const uint8_t *)spv0, sizeof spv0},
         {lp_key(gate_key_fsjson), 1, (const uint8_t *)jfj, strlen(jfj)},   // 只有 json、没有 spv：探测要两样都在才算「库里有」
         {lp_key(gate_key_vssb), 1, (const uint8_t *)jvsb, strlen(jvsb)}, {lp_key(gate_key_vssb), 52, (const uint8_t *)spv0, sizeof spv0},
         {lp_key(gate_key_fssb), 1, (const uint8_t *)jfsb, strlen(jfsb)}, {lp_key(gate_key_fssb), 52, (const uint8_t *)spv0, sizeof spv0},
         {lp_key(gate_key_fspsb), 1, (const uint8_t *)jfpsb, strlen(jfpsb)}, {lp_key(gate_key_fspsb), 52, (const uint8_t *)spv_psb, sizeof spv_psb},   // 绑定表里没有存储槽、SPIR-V 带 PhysicalStorageBufferAddresses
+        {lp_key(key_fragcoord), 1, (const uint8_t *)fragcoord_json[0], strlen(fragcoord_json[0])},
+        {lp_key(key_fragcoord), 52, (const uint8_t *)spv_fragcoord, sizeof spv_fragcoord},
+        {lp_key(key_fragcoord_member), 1, (const uint8_t *)fragcoord_json[1], strlen(fragcoord_json[1])},
+        {lp_key(key_fragcoord_member), 52, (const uint8_t *)spv_fragcoord_member, sizeof spv_fragcoord_member},
+        {lp_key(key_fragcoord_reflection), 1, (const uint8_t *)fragcoord_json[2], strlen(fragcoord_json[2])},
+        {lp_key(key_fragcoord_reflection), 52, (const uint8_t *)spv0, sizeof spv0},
     };
-    for (int i = 0; i < 11; i++) for (int j = i + 1; j < 11; j++)   // (键, 种类) 升序
+    for (int i = 0; i < REC_COUNT; i++) for (int j = i + 1; j < REC_COUNT; j++)   // (键, 种类) 升序
         if (rec[j].key < rec[i].key || (rec[j].key == rec[i].key && rec[j].kind < rec[i].kind)) { __typeof__(rec[0]) t = rec[i]; rec[i] = rec[j]; rec[j] = t; }
-    uint64_t keys[11]; uint8_t kinds[11]; const uint8_t *data[11]; size_t lens[11];
-    for (int i = 0; i < 11; i++) { keys[i] = rec[i].key; kinds[i] = rec[i].kind; data[i] = rec[i].d; lens[i] = rec[i].n; }
-    CHECK(lp_write(dir, keys, kinds, data, lens, 11) == 0, "gate container written");
+    uint64_t keys[REC_COUNT]; uint8_t kinds[REC_COUNT]; const uint8_t *data[REC_COUNT]; size_t lens[REC_COUNT];
+    for (int i = 0; i < REC_COUNT; i++) { keys[i] = rec[i].key; kinds[i] = rec[i].kind; data[i] = rec[i].d; lens[i] = rec[i].n; }
+    CHECK(lp_write(dir, keys, kinds, data, lens, REC_COUNT) == 0, "gate container written");
     setenv("S2A_SHADER_REVISION_ROOT", root, 1); unsetenv("S2A_DIRECT_CACHE_DIR");
     static const char prof_on[] = "{\"schema\":\"s2a-direct-profile-v1\",\"profileHash\":\"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":{\"storageBufferOffsetAlignment\":16,\"supportsGeometryShader\":true}}";
     snprintf(external_profile, sizeof external_profile, "%s", prof_on);
@@ -2958,6 +2983,58 @@ static int lp_gate_test(void) {
             CHECK(hits2 >= hits1 + 4, "stage-key cache: each of the four resolves was answered from the cache (hits +%llu)", hits2 - hits1);
         }
         gc_fssb_un_off();
+    }
+    {
+        fixture_origin_independent = -1;   // 另测生产缺省与原点许可，包含此前已备忘的同键库件。
+        struct rp_shader_req q = {.prim = 4};
+        const struct rp_prog *p = NULL;
+        setenv("S2A_PW_TEST_DIR", root, 1);
+        rp_shader_reset(); compiler_calls = 0;
+        gc_origin_on();
+        CHECK(!rp_shader_resolve(&q, &p) && p && p->lib_sourced && compiler_calls == 0,
+              "origin: a fragment shader without FragCoord uses LibPack at lower-left");
+        nvk_prog_warm_save();
+        rp_shader_reset();
+        struct nvk_prog_rec warm = {0};
+        CHECK(nvk_prog_warm_load() == 1 && nvk_prog_warm_take(&warm),
+              "origin: the lower-left program survives the warm manifest round trip");
+        CHECK(!nvk_prog_warm_build(&warm) && rp_shader_prog_by_identity(warm.identity, &p) && p->lib_sourced,
+              "origin: a recorded lower-left LibPack program prewarms without compiling");
+        unsetenv("S2A_PW_TEST_DIR");
+        rp_shader_reset(); compiler_calls = 0;
+        gc_origin_off();
+        memcpy(rp_S.skey[1], key_fragcoord, 8);
+        CHECK(!rp_shader_resolve(&q, &p) && p && p->lib_sourced && compiler_calls == 0,
+              "origin: upper-left can memoize a LibPack fragment that declares FragCoord");
+        gc_origin_on();
+        CHECK(!rp_shader_resolve(&q, &p) && p && !p->lib_sourced && compiler_calls == 1 &&
+              strstr(captured, "\"yNegateEnabled\":true"),
+              "origin: lower-left FragCoord needs live translation even after an upper-left memo hit");
+        memcpy(rp_S.skey[1], key_fragcoord_member, 8);
+        CHECK(!rp_shader_resolve(&q, &p) && p && !p->lib_sourced && compiler_calls == 2,
+              "origin: member FragCoord needs live translation");
+        memcpy(rp_S.skey[1], key_fragcoord_reflection, 8);
+        CHECK(!rp_shader_resolve(&q, &p) && p && !p->lib_sourced && compiler_calls == 3,
+              "origin: a decoded XY read needs live translation even when optimized away");
+        memcpy(warm.keys[1], key_fragcoord, 8);
+        rp_shader_reset();
+        CHECK(nvk_prog_warm_build(&warm) < 0,
+              "origin: prewarm must recheck the fragment module for FragCoord");
+        memcpy(rp_S.skey[1], gate_key_fs, 8);
+        rp_shader_reset(); compiler_calls = 0;
+        gc_alpha_on();
+        CHECK(!rp_shader_resolve(&q, &p) && p && !p->lib_sourced && compiler_calls == 1,
+              "origin: absent FragCoord cannot bypass the alpha-test gate");
+        gc_alpha_off();
+        gc_origin_off();
+        DIR *files = opendir(root);
+        struct dirent *item;
+        if (files) {
+            while ((item = readdir(files))) if (!strncmp(item->d_name, "programs-v1", 11)) {
+                char path[600]; snprintf(path, sizeof path, "%s/%s", root, item->d_name); unlink(path);
+            }
+            closedir(files);
+        }
     }
     fake_gs_success = 0; fake_gs_result_mode = 0; external_profile[0] = 0; unsetenv("S2A_SHADER_REVISION_ROOT");
     fixture_used_slots = -1;
