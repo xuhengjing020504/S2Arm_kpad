@@ -4,6 +4,7 @@
 //   回放层按帧累计（graphics/nvn/replay/rp_gpu_time.h，nvn_be_gpu_ms 的账）。每帧交两段（各清屏 + 画一个全屏三角形），等完再读。
 // 模式（argv[2]）：
 //   on       设备支持时间戳：每段都报 DURATION 且时长 > 0；每帧读数 > 0、且不超过这一帧从交段到等完的墙钟；没交段的帧 -1
+//   detail   开启通道调试读数：完成回调、帧日志和 ADPF 各收到同一份段时长
 //   no-ts    假的设备能力：图形队列 timestampValidBits 报 0（包 vkGetPhysicalDeviceQueueFamilyProperties）→ 每段 NONE、每帧 -1
 //   off      开关 nvk_gpu_time=0：同 no-ts
 //   withdraw 负对照：开关关着却按 on 验收，必须报红退出 1
@@ -20,7 +21,8 @@
 #include "rp_gpu_time.h"
 
 extern void __real_vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice, uint32_t *, VkQueueFamilyProperties *);
-static int g_no_ts, g_flag_off, g_dq_on;
+extern void nvn_gpu_vk_test_fail_fence(uint64_t signal);
+static int g_no_ts, g_flag_off, g_detail, g_dq_on;
 void __wrap_vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice phys, uint32_t *n, VkQueueFamilyProperties *props) {
     __real_vkGetPhysicalDeviceQueueFamilyProperties(phys, n, props);
     if (g_no_ts && props) for (uint32_t i = 0; i < *n; i++) props[i].timestampValidBits = 0;
@@ -28,7 +30,7 @@ void __wrap_vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice phys, uint
 int nvn_plat_flag(const char *name, int dflt) {
     if (!name) return dflt;
     if (!strcmp(name, "nvk_gpu_time")) return g_flag_off ? 0 : dflt;
-    if (!strcmp(name, "nvk_gputime")) return 0;   // 调试读数关着：走逐帧 GPU 时间自己的两槽池
+    if (!strcmp(name, "nvk_gputime")) return g_detail;
     if (!strcmp(name, "nvk_dq")) return g_dq_on;
     return dflt;
 }
@@ -61,21 +63,34 @@ static int load_spv(const char *path, void **buf, size_t *len) {
 static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 
 enum { W = 256, H = 256, FRAMES = 4, SEGS = 2 };
-struct done_rec { uint32_t status, kind; uint64_t ns; int calls; };
+struct time_report { uint64_t ns; int calls; };
+static struct time_report g_frame_log, g_adpf;
+void nvn_vk_frame_log_gpu_segment(uint64_t ns) { g_frame_log.ns = ns; g_frame_log.calls++; }
+void s2a_adpf_gpu_segment(uint64_t ns) { g_adpf.ns = ns; g_adpf.calls++; }
+
+struct done_rec {
+    uint32_t status, kind;
+    uint64_t ns;
+    int calls;
+    struct time_report frame_log, adpf;
+};
 static void on_done(void *user, const nvn_gpu_done *d) {
     struct done_rec *r = user;
     r->status = d->status; r->kind = d->time_kind; r->ns = d->gpu_dur_ns; r->calls++;
+    r->frame_log = g_frame_log; r->adpf = g_adpf;
+    g_frame_log = (struct time_report){0}; g_adpf = (struct time_report){0};
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) { fprintf(stderr, "usage: %s <shader_dir> <on|no-ts|off|withdraw> <dq>\n", argv[0]); return 2; }
+    if (argc != 4) { fprintf(stderr, "usage: %s <shader_dir> <on|detail|no-ts|off|withdraw> <dq>\n", argv[0]); return 2; }
     const char *sdir = argv[1], *mode = argv[2];
     g_dq_on = atoi(argv[3]) != 0;
     const int withdraw = !strcmp(mode, "withdraw");
     if (!strcmp(mode, "no-ts")) g_no_ts = 1;
     else if (!strcmp(mode, "off") || withdraw) g_flag_off = 1;
+    else if (!strcmp(mode, "detail")) g_detail = 1;
     else if (strcmp(mode, "on") != 0) return 2;
-    const int expect_time = !strcmp(mode, "on") || withdraw;
+    const int expect_time = !strcmp(mode, "on") || g_detail || withdraw;
 
     char vp[512], fp[512];
     snprintf(vp, sizeof vp, "%s/fullscreen.vert.spv", sdir);
@@ -138,6 +153,13 @@ int main(int argc, char **argv) {
     }
     const double none_ms = rp_gt_frame_ms(99);   // 没交段的帧
 
+    struct done_rec failed = {0};
+    nvn_gpu_cmd fail_cmd = NULL;
+    GPU(nvn_gpu_cmd_begin(NULL, &fail_cmd, &err));
+    nvn_gpu_vk_test_fail_fence(++signal);
+    GPU(nvn_gpu_cmd_commit(fail_cmd, signal, on_done, &failed, &err));
+    REQUIRE(nvn_gpu_fence_wait(signal, 5000000000ull, &err).code == NVN_GPU_E_FAILED);
+
     nvn_gpu_view_release(view);
     nvn_gpu_tex_release(tex);
     nvn_gpu_shader_release(vs);
@@ -146,7 +168,9 @@ int main(int argc, char **argv) {
     s2a_vk_device_destroy(&dev, 1);
     free(vspv); free(fspv);
 
-    int ok = none_ms == -1, timed = 0;
+    REQUIRE(failed.calls == 1 && failed.status == NVN_GPU_DONE_FAILED && failed.kind == NVN_GPU_TIME_NONE);
+    REQUIRE(failed.frame_log.calls == 0 && failed.adpf.calls == 0 && g_frame_log.calls == 0 && g_adpf.calls == 0);
+    int ok = none_ms == -1, timed = 0, reported = 0;
     for (int f = 0; f < FRAMES; f++) {
         for (int k = 0; k < SEGS; k++) {
             const struct done_rec *r = &rec[f][k];
@@ -155,13 +179,18 @@ int main(int argc, char **argv) {
             timed += r->kind == NVN_GPU_TIME_DURATION;
             if (!seg_ok) fprintf(stderr, "【红】帧 %d 段 %d：回调 %d 次、状态 %u、时间种类 %u、时长 %llu 纳秒（期望 %s）\n", f, k, r->calls, r->status, r->kind,
                                  (unsigned long long)r->ns, expect_time ? "DURATION 且 > 0" : "NONE");
-            ok &= seg_ok;
+            const int reports_ok = r->frame_log.calls == expect_time && r->adpf.calls == expect_time &&
+                                   r->frame_log.ns == r->ns && r->adpf.ns == r->ns;
+            if (!reports_ok) fprintf(stderr, "【红】帧 %d 段 %d：帧日志 %d 次、ADPF %d 次（各应 %d 次、时长应与完成回调一致）\n",
+                                     f, k, r->frame_log.calls, r->adpf.calls, expect_time);
+            reported += reports_ok && expect_time;
+            ok &= seg_ok && reports_ok;
         }
         const int frame_ok = expect_time ? ms[f] > 0 && ms[f] <= wall_ms[f] : ms[f] == -1;
         if (!frame_ok) fprintf(stderr, "【红】帧 %d 读数 %.4f 毫秒（这一帧墙钟 %.3f 毫秒；期望 %s）\n", f, ms[f], wall_ms[f], expect_time ? "> 0 且不超过墙钟" : "-1");
         ok &= frame_ok;
     }
-    printf("gpu-time mode=%s dq=%d timed_segments=%d/%d frame_ms=%.4f,%.4f,%.4f,%.4f none=%.0f %s\n", mode, g_dq_on, timed, FRAMES * SEGS,
+    printf("gpu-time mode=%s dq=%d timed_segments=%d/%d reported_segments=%d frame_ms=%.4f,%.4f,%.4f,%.4f none=%.0f %s\n", mode, g_dq_on, timed, FRAMES * SEGS, reported,
            ms[0], ms[1], ms[2], ms[3], none_ms, ok ? "ok" : "FAIL");
     return ok ? 0 : 1;
 }
