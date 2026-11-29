@@ -27,11 +27,22 @@ int s2a_mem_query(uint64_t a,s2a_meminfo *out) {
     out->perm=s2a_mem_readable(a,8) ? (readonly ? 1 : 3) : 0;return 0;
 }
 void s2a_host_write_hook(uint64_t a,uint64_t n) { CHECK(s2a_mem_readable(a,n)); }
-void *sw_xstack_wrap(const char *name,void *fn) { CHECK(name && fn);return fn; }
 typedef int (*perform_fn)(void *,int,...);
+#if defined(__ANDROID__) && !defined(S2A_WINDOW_CROP_HOST_TEST)
+extern void sw_xstack_thread_init(uint64_t, uint64_t);
+extern void sw_xstack_thread_fini(void);
+extern void sw_call_on_stack(void (*)(void), uint64_t);
+int g_lazy_core;
+void s2a_guest_return(void) { abort(); }
+void sw_thread_returned(void) { abort(); }
+uint64_t gate_dispatch(uint64_t ret,uint64_t *regs) { (void)ret;(void)regs;abort(); }
+static _Alignas(16) unsigned char guest_stack[65536];
+#else
+void *sw_xstack_wrap(const char *name,void *fn) { CHECK(name && fn);return fn; }
 uint64_t s2a_android_vk_guest_callback(void *fn,const uint64_t a[6]) {
     return (uint32_t)((perform_fn)fn)((void *)(uintptr_t)a[0],(int)a[1],a[2],a[3],a[4],a[5]);
 }
+#endif
 int32_t h_vi_set_layer_crop(void *layer,int32_t x,int32_t y,int32_t w,int32_t h) {
     CHECK(layer);crop_calls++;last_crop[0]=x;last_crop[1]=y;last_crop[2]=w;last_crop[3]=h;return 0;
 }
@@ -64,11 +75,11 @@ static void init(struct window *w) {
 static int perform(struct window *w,int op,uint64_t a,uint64_t b,uint64_t c) {
     return ((perform_fn)w->abi.perform)(w,op,a,b,c,(uint64_t)0);
 }
-int main(void) {
+static void run_crop(void) {
     struct window *w=&windows[0];init(w);nvn_plat_guest_window_watch(w);
     CHECK(!perform(w,3,(uintptr_t)&crop,0,0));
     if (crop_calls!=1 || memcmp(last_crop,(int[]){13,29,641,359},sizeof last_crop)) {
-        fputs("FAIL: native crop did not reach present state\n",stderr);return 1;
+        fputs("FAIL: native crop did not reach present state\n",stderr);exit(1);
     }
     uintptr_t wrapped=w->abi.perform;nvn_plat_guest_window_watch(w);CHECK(w->abi.perform==wrapped);
     original_error=-EIO;int before=crop_calls;
@@ -97,5 +108,17 @@ int main(void) {
     readonly=0;original_error=0;
     w->abi.perform=(uintptr_t)original;nvn_plat_guest_window_watch(w);CHECK(!perform(w,3,(uintptr_t)&crop,0,0));
     printf("PASS: native crop, clear, failure, reset, idempotence and original return; calls=%d\n",original_calls);
+}
+int main(void) {
+#if defined(__ANDROID__) && !defined(S2A_WINDOW_CROP_HOST_TEST)
+    uintptr_t sp;
+    __asm__ volatile("mov %0, sp" : "=r"(sp));
+    uintptr_t top=(uintptr_t)guest_stack+sizeof guest_stack;
+    sw_xstack_thread_init(sp-4096,top);
+    sw_call_on_stack(run_crop,top);
+    sw_xstack_thread_fini();
+#else
+    run_crop();
+#endif
     return 0;
 }

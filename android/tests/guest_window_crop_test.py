@@ -29,6 +29,15 @@ with tempfile.TemporaryDirectory(prefix='s2a-native-window-') as tmp:
     if not a64:
         cmd.append('-DS2A_WINDOW_CROP_HOST_TEST=1')
 
+    if a64 and '__ANDROID__' in subprocess.check_output(
+            [*compiler, '-dM', '-E', '-x', 'c', os.devnull], text=True):
+        native = ROOT / 'android/native'
+        cmd.extend(['-DS2A_DIRECT_CALLBACK_TEST=1', '-ffunction-sections', '-fdata-sections',
+                    '-Wl,--gc-sections', str(native / 'direct_callback.c'), str(native / 'direct_callback.S'),
+                    str(native / 'tsd.c'), str(native / 'plat_android.c'),
+                    str(native / 'runtime/fault/elf_host.c'), str(ROOT / 'runtime/src/entry.S'),
+                    str(ROOT / 'runtime/src/xstack.c'), '-llog', '-ldl'])
+
     def check(name, c_source, asm_source=None, expected_error=None):
         out = tmp / name
         sources = [str(c_source)] if c_source else []

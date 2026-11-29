@@ -5,6 +5,7 @@
 // 判断：sp 已在宿主栈（宿主回调客体再进宿主）就直接跳；否则在 cur 下开帧、拷 256 字节 AAPCS64 栈参数（32 格；H.264 编码初始化需要 13 格）、切过去调用、切回。cur 是游标，嵌套切栈不压活帧。
 // 没登记槽的线程（主线程、宿主自建线程）直接跳，行为同改前。
 #include "native.h"
+#include "xstack_layout.h"
 #include "../../platform/plat.h"
 #include <pthread.h>
 #if defined(__APPLE__)
@@ -31,7 +32,6 @@ XS_INTERNAL uint64_t g_xs_off;  // 本线程槽相对 TSD 基址的字节偏移�
 static unsigned g_nxs; static pthread_mutex_t g_xs_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t g_xs_plat_once = PTHREAD_ONCE_INIT;
 static int g_xs_plat_err;
-typedef struct { uint64_t cur, top, bottom, gtop; } xs_slot;   // gtop：客体栈顶（拷栈参数不越过它；0 = 不限，按 256 字节拷）
 
 __attribute__((constructor)) static void xs_key_init(void) {   // 键须在任何桩被调到之前就绪（键 0 处是 pthread 自身指针，读到会被当成槽）
     pthread_key_t k; if (pthread_key_create(&k, NULL)) die("切栈：pthread_key_create 失败");
