@@ -258,6 +258,11 @@ def main():
         )
         cases = [(f'gate-{n}-dropped', old, ('    (void)0;' if n == 'unaligned' else ''), exp) for n, old, exp in gate_lines]
         cases += [
+            ('origin-decl-not-checked', '.require_origin_independent = state_ok == LIBPACK_ORIGIN_INDEPENDENT,',
+             '.require_origin_independent = 0,', 'origin: lower-left FragCoord needs live translation'),
+            ('origin-memo-shares-upper-left', 'lp_memo_key(mk, (const uint8_t (*)[8])keys, stages, state_ok, g.storage_alignment);',
+             'lp_memo_key(mk, (const uint8_t (*)[8])keys, stages, state_ok == LIBPACK_ORIGIN_INDEPENDENT ? LIBPACK_ALIGNED : state_ok, g.storage_alignment);',
+             'origin: lower-left FragCoord needs live translation'),
             ('snap-not-counted', '    atomic_fetch_add_explicit(&g_lp_gate_snap[s->lp_gate], 1, memory_order_relaxed);\n', '', 'gate readout line'),
             ('live-not-counted', '        atomic_fetch_add_explicit(&g_lp_gate_live[s->lp_gate], 1, memory_order_relaxed);\n', '', 'gate readout line'),
             ('gate-not-on-snapshot', '    s->lp_gate = libpack_gate_mask(&s->f.gfx);',

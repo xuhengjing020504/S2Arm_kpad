@@ -842,6 +842,37 @@ static int lp_spv_viewport_builtin(const uint8_t *spv, size_t n) {
     }
     return 0;
 }
+
+// Ryujinx InstEmitAttribute.EmitIpa 只在片元读取 PositionY 时查询 YNegateEnabled。
+// Dsh 在解码标记读取 PositionX / PositionY 时写出 frag_coord（仅写 true），覆盖已被优化掉的读取；
+// 再核对最终 SPIR-V 的 FragCoord 声明。组装饰也须通过 OpDecorate 声明内建。
+static int lp_fs_origin_independent(struct s2a_jv reflection, const uint8_t *spv, size_t n) {
+    struct s2a_jv field;
+    if (!s2a_jv_obj_find(reflection, "frag_coord", &field)) return 0;
+    const uint32_t *w = (const uint32_t *)spv;
+    const size_t nw = n / sizeof(*w);
+    for (size_t i = 5; i < nw; ) {
+        const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (!wc || wc > nw - i) return 0;
+        unsigned decoration = 0;
+        switch (op) {
+        case SpvOpDecorate:
+        case SpvOpDecorateId:
+        case SpvOpDecorateString: decoration = 2; break;
+        case SpvOpMemberDecorate:
+        case SpvOpMemberDecorateIdEXT:
+        case SpvOpMemberDecorateString: decoration = 3; break;
+        }
+        if (decoration) {
+            if (wc <= decoration) return 0;
+            if (w[i + decoration] == SpvDecorationBuiltIn &&
+                (wc != decoration + 2 || (op != SpvOpDecorate && op != SpvOpMemberDecorate) ||
+                 w[i + decoration + 1] == SpvBuiltInFragCoord)) return 0;
+        }
+        i += wc;
+    }
+    return 1;
+}
 // 支撑缓冲长度：离线库的翻译器回答「宿主有贴图尺寸表」（ABI 2，translator/dmsh_xlate Accessor），程序的支撑块声明到 3776 字节，
 //   偏移 2608 起是 73 项 × 16 字节的尺寸表。安卓宿主不填这张表：按 3776 分配、回放核心整块清零，表项全 0 时着色器走旧路径
 //   （倍率恒 1，与机上现编同口径）。只按 2608 绑的话越界读到的是未定义值（设备没开 robustBufferAccess）
@@ -992,6 +1023,11 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
             { lp_fail(why, why_size, "%s %s gs_input_topology is not %d", khex, jname, gs_topology); goto done; }
         if (sn < 20 || (sn & 3) || *(const uint32_t *)spv != 0x07230203u)
             { lp_fail_reflect(why, why_size, "%s %s is not a SPIR-V module", khex, sname); goto done; }
+        if (nvn == 1 && gfx && gfx->require_origin_independent && !lp_fs_origin_independent(top, spv, sn)) {
+            if (why && why_size) snprintf(why, why_size, "%s %s fragment coordinates may depend on the window origin", khex, sname);
+            out = S2A_LIBPACK_MISS;
+            goto done;
+        }
         const int stage_no = lp_stage_no(st);
         {
             int window = lp_stage_ssbo_window(top, gfx, stage_no, spv, sn, contract, why, why_size);

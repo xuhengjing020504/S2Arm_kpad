@@ -79,6 +79,7 @@ struct s2a_libpack_gfx {
     size_t profile_bytes;
     uint32_t storage_alignment;   // 后端实际的 minStorageBufferOffsetAlignment
     int require_ssbo_window;      // 本次绑定需要经验证的窗口合同
+    int require_origin_independent;   // 窗口原点左下时核对片元反射与 FragCoord 声明
 };
 int s2a_libpack_profile_geometry_shader(const char *profile_json, size_t profile_bytes);
 /* 能力核（见 .c）：删掉模块用不上的 Float64 / Int64 能力声明（本后端设备从不启用 shaderFloat64 / shaderInt64），

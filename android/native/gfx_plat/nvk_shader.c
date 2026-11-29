@@ -1254,7 +1254,7 @@ static int depth_clip_cap(void) {   // 1 = 有；能力还没取到时按没有�
     if (c < 0) { nvn_gpu_caps cp; nvn_gpu_caps_get(&cp); c = (cp.caps & NVN_GPU_CAP_DEPTH_CLIP_CTL) != 0; if (!cp.caps) return 0; atomic_store(&v, c); }
     return c;
 }
-// 状态闸：每条闸一位。非对齐若是唯一条件，可以尝试带 SSBO 窗口合同的库件。
+// 状态闸：每条闸一位。只有一种差异时，非对齐与左下原点都可在取库时逐件核对。
 enum { LPG_DEPTH = 1, LPG_ORIGIN = 2, LPG_ALPHA = 4, LPG_A2C = 8, LPG_DUAL = 16, LPG_UNALIGNED = 32, LPG_N = 6 };
 static unsigned libpack_gate_mask(const struct s2a_compile_graphics_src *g) {
     unsigned m = 0;
@@ -1266,16 +1266,18 @@ static unsigned libpack_gate_mask(const struct s2a_compile_graphics_src *g) {
     if (g->has_unaligned_ssbo && g->unaligned_ssbo) m |= LPG_UNALIGNED;   // 预编库按 Metal 翻译、存储缓冲一律当对齐：Vulkan 绑定要往下对齐到 minStorageBufferOffsetAlignment，偏差只有现编（读 c0 的偏移）会补
     return m;
 }
-enum libpack_state { LIBPACK_OTHER_STATE, LIBPACK_ALIGNED, LIBPACK_SSBO_WINDOW };
+enum libpack_state { LIBPACK_OTHER_STATE, LIBPACK_ALIGNED, LIBPACK_SSBO_WINDOW, LIBPACK_ORIGIN_INDEPENDENT };
 
 static enum libpack_state libpack_state_for_gate(unsigned gate) {
     if (!gate) return LIBPACK_ALIGNED;
+    if (gate == LPG_ORIGIN) return LIBPACK_ORIGIN_INDEPENDENT;
     return gate == LPG_UNALIGNED ? LIBPACK_SSBO_WINDOW : LIBPACK_OTHER_STATE;
 }
 
 static void libpack_note_state(struct nvk_prog_rec *rec, enum libpack_state state, const struct rp_prog *prog) {
     rec->lp_ssbo_window = state == LIBPACK_SSBO_WINDOW && prog->lib_sourced;
     rec->lp_ok = state == LIBPACK_ALIGNED || rec->lp_ssbo_window ? 2 : 0;
+    if (state == LIBPACK_ORIGIN_INDEPENDENT && prog->lib_sourced) rec->lp_ok = NVK_PROG_LP_ORIGIN_INDEPENDENT;
 }
 // 状态闸读数（只读，不改任何取程序决定）。取库在 state_ok 假时无声返回，「程序累计」里命中 / 没有 / 坏 / 不可用四个数都看不到这部分程序：
 // 只知道现场编译很多、不知道是库里没有还是根本没问库。下标 = 被挡下的闸位集合（0 = 放行）；
@@ -1442,7 +1444,7 @@ static void lp_note_keys(const uint8_t keys[6][8], int nst, uint32_t stages) {  
     }
 }
 enum { LPBAD_BUILD = 1 };   // 取到了库程序、build 不过（绑定映射 / 解析不认 / 绑定数超限 / 绑定核对回退）
-static _Atomic uint64_t g_n_libpack, g_n_libpack_bad, g_lp_unaligned_refused;
+static _Atomic uint64_t g_n_libpack, g_n_libpack_bad, g_lp_unaligned_refused, g_lp_origin_hits;
 // 计算程序「为什么没走出包预编库」的备忘（只作诊断，不影响取程序）：按计算阶段键记最近 64 个，回放层的 spill 派发行与调查用。
 //   命中库的键撤掉旧备忘；备忘满了按轮转覆盖。查表的是回放线程、写表的是提交线程 / 预热线程，一把小锁。
 enum { CSN_NONE, CSN_UNALIGNED, CSN_SHARED, CSN_MISS, CSN_REJECT, CSN_REFLECT, CSN_BUILD };
@@ -1555,6 +1557,8 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
     // 窗口 ABI 必须经过库件校验。关闭时，计算走原对齐拒查与具名诊断。
     if (state_ok == LIBPACK_SSBO_WINDOW && !nvn_plat_flag("nvk_libpack_ssbo_window", 1))
         state_ok = LIBPACK_OTHER_STATE;
+    if (state_ok == LIBPACK_ORIGIN_INDEPENDENT && !nvn_plat_flag("nvk_libpack_origin_independent", 1))
+        state_ok = LIBPACK_OTHER_STATE;
     if (!root || !state_ok || (!ckey && stages != 0x1u && stages != 0x3u && stages != 0x7u) || nvn_plat_flag("no_libpack", 0)) {
         // 计算侧对齐闸的拒查有界具名（程序键 + 原因）：库根在、ckey 非空、state_ok 假 = 非对齐 sbuf 拒查，
         //   真机直接看到闸生效。每次取程序都可能撞上：一行一个事件只打前 8 条防日志洪泛，之后只累计。
@@ -1596,6 +1600,7 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
             .profile_bytes = pc->profile_bytes,
             .storage_alignment = caps.min_ssbo_align,
             .require_ssbo_window = state_ok == LIBPACK_SSBO_WINDOW,
+            .require_origin_independent = state_ok == LIBPACK_ORIGIN_INDEPENDENT,
         };
         if (ckey) {
             // 出库共享内存闸要设备 maxComputeSharedMemorySize 真值：取本局 provider profile（现编同一来源）；
@@ -1650,6 +1655,7 @@ static void libpack_mark_bad(const uint8_t identity[32], const uint8_t *ckey) {
 }
 static void libpack_note_hit(const uint8_t identity[32], const char *route, enum libpack_state state) {
     atomic_fetch_add(&g_n_libpack, 1);
+    if (state == LIBPACK_ORIGIN_INDEPENDENT) atomic_fetch_add_explicit(&g_lp_origin_hits, 1, memory_order_relaxed);
     if (state != LIBPACK_SSBO_WINDOW || !nvn_plat_flag("nvk_hitch_log", 0)) return;
     static _Atomic unsigned noted;
     if (atomic_fetch_add_explicit(&noted, 1, memory_order_relaxed) >= 128) return;
@@ -1829,7 +1835,7 @@ static void prog_tally_text(char *b, size_t bn) {
                                   (unsigned long long)atomic_load(&g_n_lp_memo_hit), (unsigned long long)atomic_load(&g_n_lp_memo_full), mb >> 10);
     }
 }
-// 状态闸读数一行（与「程序累计」同一节拍）：哪几条闸把程序挡在出包预编库之外。
+// 状态闸读数一行（与「程序累计」同一节拍）：原专化状态的分布。核对后采用库件的左下原点命中另计。
 //   闸位集合 → 「透明测试+存储缓冲不对齐」这样的名字；直方图按「被挡下」的份数取前 5 名（并列按位集合小的在前），0 号格是放行。
 static void lp_gate_name(unsigned mask, char *b, size_t bn) {
     static const char *const k_name[LPG_N] = {"深度模式", "窗口原点左下", "透明测试", "透明转覆盖", "双源混合", "存储缓冲不对齐"};
@@ -1857,7 +1863,9 @@ static void lp_gate_text(char *b, size_t bn) {
     size_t o = (size_t)snprintf(b, bn, "出包预编库状态闸：新程序 ");
     if (o < bn) o += lp_gate_hist_text(b + o, bn - o, g_lp_gate_snap);
     if (o < bn) o += (size_t)snprintf(b + o, bn - o, "；现场编 ");
-    if (o < bn) lp_gate_hist_text(b + o, bn - o, g_lp_gate_live);
+    if (o < bn) o += lp_gate_hist_text(b + o, bn - o, g_lp_gate_live);
+    const uint64_t origin = atomic_load_explicit(&g_lp_origin_hits, memory_order_relaxed);
+    if (origin && o < bn) snprintf(b + o, bn - o, "；窗口原点核对后命中 %llu", (unsigned long long)origin);
 }
 // 探测读数一行（只在开了 nvk_gate_probe 且真探过时才有）：返回探过的份数，0 = 没有读数、不打这一行。
 static uint64_t lp_gate_probe_text(char *b, size_t bn) {
@@ -2392,8 +2400,9 @@ static struct entry *warm_work_run(const struct nvk_prog_rec *rec, int nst) {
         views[st].key = rec->keys[st];   // 拒收 / 合规核对行要靠它打程序键
         if (rec->c1_ok & (1u << st)) { views[st].c1 = rec->c1[st]; views[st].c1_bytes = rec->c1_len[st]; }
     }
-    const enum libpack_state lib_state = rec->lp_ok != 2 ? LIBPACK_OTHER_STATE :
+    enum libpack_state lib_state = rec->lp_ok != 2 ? LIBPACK_OTHER_STATE :
         rec->lp_ssbo_window ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED;
+    if (!compute && rec->lp_ok == NVK_PROG_LP_ORIGIN_INDEPENDENT) lib_state = LIBPACK_ORIGIN_INDEPENDENT;
     // 预热清单不记绘制图元：几何程序这里取不到（topology 传 NULL → miss），等提交线程按本笔图元取
     if (!bytes && libpack_fetch(rec->identity, compute ? NULL : (const uint8_t (*)[8])rec->keys,
                                 compute ? 0 : rec->stage_mask, compute ? rec->keys[0] : NULL, lib_state, NULL, &pc, &bytes, &len)) {
