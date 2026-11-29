@@ -2567,19 +2567,23 @@ static const char *image_resolve(nvn_gpu_cmd c, const struct rp_prog *pg, int pi
             nvn_plat_log(NVN_PLAT_LOG_RED, "draw", b); }
         return IMGW(2);
     }
-    uint32_t levels = has_view && view.set_levels ? (view.nlevels ? view.nlevels : 1) : (snap.d.levels ? snap.d.levels : 1);
-    int swizzled = 0;
-    for (int ch = 0; ch < 4; ch++) {
-        uint32_t sw = has_view && view.set_swizzle ? view.swz[ch] : snap.set_swz && snap.swz ? (snap.swz >> (3 * ch) & 7) : (uint32_t)(2 + ch);
-        if (sw <= 5 && sw != (uint32_t)(2 + ch)) swizzled = 1;
-    }
-    if (levels != 1 || swizzled) return IMGW(3);
+    const uint32_t tex_levels = snap.d.levels ? snap.d.levels : 1;
+    const int has_levels = has_view && view.set_levels;
+    const uint32_t base_level = has_levels ? view.base_level : 0;
+    const uint32_t levels = has_levels ? (view.nlevels ? view.nlevels : 1) : tex_levels;
+    if (base_level >= tex_levels || levels > tex_levels - base_level) return IMGW(3);
     view_t fv; if (has_view) fv = view; else memset(&fv, 0, sizeof fv);
     int target_change = rp_decl_view_target(&snap, &fv, has_view, rp_prog_dtt(pg, pi)[i]);
     if (target_change < 0) return IMGW(4);
     *out = rp_view_by_id((int)(h & 0xFFFFF), c, snapout);
     if (!*out || !snapout->serial) return IMGW(1);
-    if (target_change || vfmt != format) {   // 目标和格式在同一份存储视图上组合。
+    // ImageRead / ImageWrite 访问视图的基准级。采样视图保留全部级和通道映射，绑定存储图像时后端另取恒等通道视图。
+    if (target_change || vfmt != format || levels > 1) {
+        if (levels > 1) {
+            fv.set_levels = 1;
+            fv.base_level = (uint8_t)base_level;
+            fv.nlevels = 1;
+        }
         if (vfmt != format) { fv.set_format = 1; fv.format = (uint16_t)vfmt; }
         *out = rp_view_for(snapout, &fv, c);
         if (!*out) return IMGW(5);

@@ -1246,7 +1246,18 @@ nvn_gpu_view rp_view_by_id(int id, nvn_gpu_cmd c, tex_t *t_out) {
             if (!owned) nvn_unimpl("gpu", "registered_view_allocation", r);
             else if (nvn_gpu_ok(nvn_gpu_view_create(x->g, sample_view_rec(&t, &v, has_v, &sv), &owned->view, &err))) {
                 r->owned = owned; r->view = owned->view; r->of = x; x->nreg++;
-            } else { free(owned); nvn_unimpl("gpu", "view_create", r); }
+            } else {
+                free(owned);
+                if (nvn_unimpl("gpu", "view_create", r) == 1) {
+                    char b[400];
+                    snprintf(b, sizeof b, "登记贴图 %d：%ux%ux%u，目标 %d → %d，格式 %#x → %#x，级 %u+%u，层 %u+%u：%s",
+                             id, t.d.width, t.d.height, t.d.depth, t.d.target, has_v && v.set_target ? (int)v.target : t.d.target,
+                             (unsigned)t.d.format, has_v && v.set_format ? (unsigned)v.format : (unsigned)t.d.format,
+                             has_v && v.set_levels ? (unsigned)v.base_level : 0, has_v && v.set_levels ? (unsigned)v.nlevels : t.d.levels,
+                             has_v && v.set_layers ? (unsigned)v.min_layer : 0, has_v && v.set_layers ? (unsigned)v.nlayers : rp_tex_layer_count(&t), err.why);
+                    nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", b);
+                }
+            }
         }
         r->gen = g_ser_gen; out = r->view;
     }

@@ -59,6 +59,18 @@ int main(void) {
               (int)p.type, p.base_layer, p.nlayers, p.why);
     }
     {
+        struct nvn_vk_texview_plan p = plan(NVN_TEXTURE_TARGET_3D, 1, 1, 2, NULL, 0, 1);
+        CHECK(p.ok && p.type == VK_IMAGE_VIEW_TYPE_3D && p.base_level == 0 && p.nlevels == 2,
+              "depth-one 3D default view type=%d mip=%u+%u (want 3D 0+2): %s",
+              (int)p.type, p.base_level, p.nlevels, p.why);
+        view_t v = view_levels_layers(1, 1, 0, 1);
+        v.set_target = 1; v.target = NVN_TEXTURE_TARGET_2D;
+        p = plan(NVN_TEXTURE_TARGET_3D, 1, 1, 2, &v, 0, 1);
+        CHECK(p.ok && p.type == VK_IMAGE_VIEW_TYPE_2D && p.base_level == 1 && p.nlevels == 1,
+              "depth-one 3D explicit 2D view type=%d mip=%u+%u (want 2D 1+1): %s",
+              (int)p.type, p.base_level, p.nlevels, p.why);
+    }
+    {
         // main 上 3D 的 layers 固定为 1，显式 0+1 采样过去能过；这里必须是正例（不新增回归）。
         view_t v = view_levels_layers(0, 1, 0, 1);
         struct nvn_vk_texview_plan p = plan(NVN_TEXTURE_TARGET_3D, 2, 1, 1, &v, 0, 1);
