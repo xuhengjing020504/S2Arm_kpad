@@ -2803,6 +2803,13 @@ static int readback_exact(uint32_t nvn_format) {
     if (nvn_format == NVN_FORMAT_DEPTH24) return 0;
     return 1;
 }
+static int vertex_buffer_format_supported(VkFormat format) {
+    if (format == VK_FORMAT_UNDEFINED) return 0;
+    VkFormatProperties p;
+    s2a_vk_format_properties(g.phys, format, &p);
+    return !!(p.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT);
+}
+
 uint32_t nvn_gpu_format_caps(uint32_t nvn_format) {
     if (!g_open) return 0;
     nvn_fmt_info info;
@@ -2825,17 +2832,14 @@ uint32_t nvn_gpu_format_caps(uint32_t nvn_format) {
     if (o & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) out |= NVN_GPU_FMT_STORAGE;
     if (nvn_vk_format_is_depth(f)) out |= NVN_GPU_FMT_DEPTH;
     if (o & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT) out |= NVN_GPU_FMT_ATOMIC;
-    if (o & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) out |= NVN_GPU_FMT_VERTEX;
+    // 顶点取数用原始缓冲格式；贴图上传可能另有展开或解码格式。
+    VkFormat vf = nvn_vk_format(nvn_vattr_fmt_canon(nvn_format));
+    if (!bcdec && !nvn_vattr_must_cpu_decode(nvn_format) &&
+        (vf == f ? !!(p.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) : vertex_buffer_format_supported(vf)))
+        out |= NVN_GPU_FMT_VERTEX;
     if (nvn_vk_format_substituted(nvn_format)) out |= NVN_GPU_FMT_SUBST;   // #398：D24 换 D32 存储
     if (readback_exact(nvn_format)) out |= NVN_GPU_FMT_READBACK;
-    if (expand) {
-        out |= NVN_GPU_FMT_SUBST;   // 存储被换成展开目标，逐字节拷贝要核心换算
-        VkFormat sf = nvn_vk_format(nvn_format);
-        VkFormatProperties sp;
-        memset(&sp, 0, sizeof sp);
-        if (sf != VK_FORMAT_UNDEFINED) s2a_vk_format_properties(g.phys, sf, &sp);
-        if (!(sp.optimalTilingFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) out &= ~NVN_GPU_FMT_VERTEX;
-    }
+    if (expand) out |= NVN_GPU_FMT_SUBST;   // 存储被换成展开目标，逐字节拷贝要核心换算
     // 走计算解码的块压缩格式：能力是照「解码后的格式」查的，但它只能被采样——建图入口不收渲染 / 存储用途。
     // 把解码后格式的「可存储」原样报出去，核心会给带 IMAGE 标志的压缩贴图加存储用途，建图就被拒（#697：Mali 上 5 种格式的贴图全建不出来，背景全黑）。
     if (bcdec) out &= NVN_GPU_FMT_SAMPLE | NVN_GPU_FMT_FILTER | NVN_GPU_FMT_READBACK;   // 回读照样是原压缩块字节（copy_tex_buf → bc_readback）
@@ -5159,6 +5163,12 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
         if (nvn_vattr_must_cpu_decode(d->attr[i].fmt)) {
             nvn_gpu_rc bad = fail(err, NVN_GPU_E_UNSUPPORTED,
                                   "顶点属性格式 0x%x 需要 CPU 顶点解码（本后端未实现）", d->attr[i].fmt);
+            destroy_pipe_objects(p);
+            return bad;
+        }
+        if (!vertex_buffer_format_supported(f)) {
+            nvn_gpu_rc bad = fail(err, NVN_GPU_E_UNSUPPORTED,
+                                  "顶点属性 %d 格式 0x%x（VkFormat %d）缺 VERTEX_BUFFER 能力", i, d->attr[i].fmt, (int)f);
             destroy_pipe_objects(p);
             return bad;
         }

@@ -96,11 +96,30 @@ void rp_pass_slot_size(int i,uint32_t *w,uint32_t *h){(void)i;*w=*h=64;}void rp_
 int rp_pass_parked(void){return 0;}void rp_pass_prepare_draw(nvn_gpu_cmd c,uint32_t color_write_mask){(void)c;(void)color_write_mask;} void rp_pass_want_layered(nvn_gpu_cmd c, int layered) { (void)c; (void)layered; }void rp_pass_land_reads(nvn_gpu_cmd c,const rp_pass_read *ts,int n){(void)c;(void)ts;(void)n;}
 static void pass(nvn_gpu_cmd c,int clear){nvn_gpu_pass_desc p={0};p.ncolor=1;p.color[0].view=target_view;p.color[0].load=clear?NVN_GPU_LOAD_CLEAR:NVN_GPU_LOAD_LOAD;p.color[0].store=NVN_GPU_STORE_STORE;p.color[0].clear.f[3]=1;p.w=p.h=64;p.layers=1;nvn_gpu_pass_begin(c,&p);pass_open=1;}
 int rp_pass_begin(nvn_gpu_cmd c){if(!pass_open)pass(c,0);return 1;}void rp_pass_flush(nvn_gpu_cmd c){if(pass_open){nvn_gpu_pass_end(c);pass_open=0;}}
+static void check_vertex_formats(void) {
+    REQUIRE(nvn_gpu_format_caps(NVN_FORMAT_RGB32F) & NVN_GPU_FMT_VERTEX);
+    REQUIRE(!(nvn_gpu_format_caps(NVN_FORMAT_DEPTH32F) & NVN_GPU_FMT_VERTEX));
+    REQUIRE(!(nvn_gpu_format_caps(NVN_FORMAT_RG32_I2F) & NVN_GPU_FMT_VERTEX));
+    nvn_gpu_pipe_desc pd = {0};
+    pd.poly.mode = NVN_POLYGON_MODE_FILL;
+    pd.color.logic_op = 3;
+    pd.prim = 4;
+    pd.samples = 1;
+    pd.cfmt[0] = NVN_FORMAT_RGBA8;
+    pd.st[NVN_GPU_SH_VS].sh = prog.sh[0];
+    pd.st[NVN_GPU_SH_FS].sh = prog.sh[1];
+    pd.attr[0].fmt = NVN_FORMAT_DEPTH32F;
+    pd.stream[0].stride = 4;
+    nvn_gpu_pipe pipe = NULL;
+    REQUIRE(nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &pipe, &err).code == NVN_GPU_E_UNSUPPORTED);
+    REQUIRE(!pipe && strstr(err.why, "VERTEX_BUFFER"));
+}
 // mode 0：只设了 attr0（nattr=1），location 3 在属性表外；mode 1：nattr=4，attr3 的格式是 0、流号指着已用的流 0。
 static void run_case(struct s2a_vk_device *d,const char *dir,int mode){
  nvn_gpu_open_desc od={0};od.host_device=d;od.app_label="real-replay-zero-attr";GPU(nvn_gpu_open(&od,&err));
  memset(&prog,0,sizeof prog);
  prog.sh[0]=shader(dir,"zattr.vert",NVN_GPU_SH_VS,NULL);prog.sh[1]=shader(dir,"quad.frag",NVN_GPU_SH_FS,NULL);prog.attr_mask=1u|1u<<3;prog.color_out_mask=15;
+ if (!mode) check_vertex_formats();
  memset(guest,0,sizeof guest);float (*v)[4]=(float(*)[4])(void*)(guest+256);
  static const float corner[6][2]={{-1,-1},{-1,1},{1,-1},{1,-1},{-1,1},{1,1}};
  for(unsigned j=0;j<6;j++){v[j][0]=corner[j][0];v[j][1]=corner[j][1];v[j][2]=0;v[j][3]=1;}
