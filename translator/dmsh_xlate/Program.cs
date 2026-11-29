@@ -160,6 +160,9 @@ static class SwshXlate
         //   （DirectGpuAccessor 按设备真能力答）同口径。缺省 false = 最低档案：只读非缓冲图像声明具体格式，任何设备都合法；
         //   声明与设备不配时出库件在绑定核时被拒、退回现编（#1850 的 rp_shader_lib_reject），不出库成死件（#1774 ②）。
         public bool QueryHostSupportsImageLoadFormattedRaw() => _job["imgload_raw"] is JsonNode n && (bool)n;
+        // This accessor targets Vulkan SPIR-V, including the intermediate used for Metal reflection.
+        // Use TexturePass to lower variable texel offsets to coordinates for the Vulkan 1.1 target.
+        public bool QueryHostSupportsNonConstantTextureOffset() => false;
         public bool QueryBindlessPhiSeeThrough() => true;
         public bool QueryS2ARuntimeState() => false;   // 直连宿主不填 s2a_flags / s2a_point（compat/tree IGpuAccessor.QueryS2ARuntimeState）
         public bool QueryHostSpirvLayerExt() => true; // Metal conversion consumes the legacy EXT form.
