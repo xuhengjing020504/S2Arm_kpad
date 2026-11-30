@@ -169,7 +169,7 @@ int rp_state_op(uint32_t op, const void *a, uint32_t size) {
             } else nvn_unimpl("rec", "bind_img_out_of_range", a);
             return 1; }
         case OP_STENCIL: { const p_stencil *b = a;
-            if (b->which != 2) rp_dss_dirty = 1;
+            // 掩码和参考值逐笔以动态状态下发，不改变管线。
             for (int f = 0; f < 2; f++) if (b->face & (1 << f)) { if (b->which == 0) rp_S.st_vmask[f] = (uint32_t)b->value_mask; else if (b->which == 1) rp_S.st_wmask[f] = (uint32_t)b->mask; else rp_S.st_ref[f] = (uint32_t)b->ref; }
             return 1; }
         case OP_POLY_OFFSET: rp_S.po = *(const p_poly_offset *)a; return 1;
