@@ -2765,7 +2765,7 @@ static int lp_gate_test(void) {
     extern void nvk_shader_test_gate_probe_line(char *out, size_t n);
     extern void nvk_shader_test_ssbo_line(char *out, size_t n);
     fake_depth_clip = 0; fixture_depth_zero = 1; fixture_origin_lower_left = 0; fake_geometry_enabled = 1;
-    fixture_origin_independent = 0;   // 原状态闸与读数合同仍要在关闭档通过。
+    fixture_origin_independent = -1;   // 未设属性的玩家包必须按实际窗口原点选程序。
     fixture_used_slots = 1;   // 开关缺省关之后，整张用例表按「调试包设了 nvk_lp_used_slots=1」跑；只有「属性没设」「显式设 0」两行改成读缺省 / 读 0
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
     gate_alpha0 = rp_S.color.alpha_func; gate_src0 = rp_S.blend[0].src_rgb;
@@ -2985,7 +2985,7 @@ static int lp_gate_test(void) {
         gc_fssb_un_off();
     }
     {
-        fixture_origin_independent = -1;   // 另测生产缺省与原点许可，包含此前已备忘的同键库件。
+        fixture_origin_independent = 1;   // 显式打开诊断对照，包含此前已备忘的同键库件。
         struct rp_shader_req q = {.prim = 4};
         const struct rp_prog *p = NULL;
         setenv("S2A_PW_TEST_DIR", root, 1);
@@ -3000,6 +3000,11 @@ static int lp_gate_test(void) {
               "origin: the lower-left program survives the warm manifest round trip");
         CHECK(!nvk_prog_warm_build(&warm) && rp_shader_prog_by_identity(warm.identity, &p) && p->lib_sourced,
               "origin: a recorded lower-left LibPack program prewarms without compiling");
+        rp_shader_reset();
+        fixture_origin_independent = -1;
+        CHECK(nvk_prog_warm_build(&warm) < 0 && !rp_shader_prog_by_identity(warm.identity, &p),
+              "origin: the production default cannot publish a lower-left library-only warm record");
+        fixture_origin_independent = 1;
         unsetenv("S2A_PW_TEST_DIR");
         rp_shader_reset(); compiler_calls = 0;
         gc_origin_off();
