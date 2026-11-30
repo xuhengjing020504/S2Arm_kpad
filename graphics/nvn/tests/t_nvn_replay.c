@@ -6181,11 +6181,26 @@ static void t_compute_image(void) {
     int creates = g_view_creates;
     const struct nvn_gpu_view_s *again = img_class_view(6, 0, 0, NVN_TEXTURE_TARGET_2D + 1, &ok);
     CHECK(ok && again == bound && g_view_creates == creates);
-    v.nlevels = 3;   // 视图的原范围越界，即使基准级本身存在也拒绝。
+    v.base_level = 3; v.nlevels = 1;   // 基准级不存在，仍拒绝。
     nvn_be_reg_tex(6, &mip, &v);
     uint64_t bad_view = nvn_unimpl_count("draw", "compute_image_view_unsupported");
     bound = img_class_view(6, 0, 0, NVN_TEXTURE_TARGET_2D + 1, &ok);
     CHECK(!ok && !bound && nvn_unimpl_count("draw", "compute_image_view_unsupported") == bad_view + 1);
+
+    // 立方体的二维面，七级中从第 1 级开始。描述符最大级截到第 6 级，存储图像只绑定第 1 级。
+    tex_t cube = mk_tex(682, 0x14000, NVN_FORMAT_RGBA8, 64, 64, 7, NVN_TEXTURE_FLAGS_IMAGE);
+    cube.d.target = NVN_TEXTURE_TARGET_CUBEMAP;
+    cube.d.depth = 6;
+    nvn_tex_layout(&cube.d, &cube.L);
+    view_t face = {.set_levels = 1, .base_level = 1, .nlevels = 7,
+                   .set_layers = 1, .nlayers = 1, .set_target = 1, .target = NVN_TEXTURE_TARGET_2D};
+    nvn_be_reg_tex(6, &cube, &face);
+    sample = rp_view_by_id(6, &g_fake_cmd, NULL);
+    CHECK(sample && sample->has_v && sample->v.base_level == 1 && sample->v.nlevels == 6 && face.nlevels == 7);
+    bound = img_class_view(6, 0, 0, NVN_TEXTURE_TARGET_2D + 1, &ok);
+    CHECK(ok && sample && bound && bound != sample && bound->of == sample->of && bound->v.set_levels &&
+          bound->v.base_level == 1 && bound->v.nlevels == 1 && bound->v.target == NVN_TEXTURE_TARGET_2D &&
+          bound->v.min_layer == 0 && bound->v.nlayers == 1);
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); pass_fresh();
 }
 
