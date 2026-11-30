@@ -1557,7 +1557,9 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
     // 窗口 ABI 必须经过库件校验。关闭时，计算走原对齐拒查与具名诊断。
     if (state_ok == LIBPACK_SSBO_WINDOW && !nvn_plat_flag("nvk_libpack_ssbo_window", 1))
         state_ok = LIBPACK_OTHER_STATE;
-    if (state_ok == LIBPACK_ORIGIN_INDEPENDENT && !nvn_plat_flag("nvk_libpack_origin_independent", 1))
+    // 片元不读 FragCoord 只证明它不消费窗口坐标，不能证明库里的顶点和配对现编产生相同的位置与深度。
+    // K Pad 同镜头投弹时，混用这两条路径会让地砖按三角形闪变。保留显式诊断对照；玩家包按实际原点取程序。
+    if (state_ok == LIBPACK_ORIGIN_INDEPENDENT && !nvn_plat_flag("nvk_libpack_origin_independent", 0))
         state_ok = LIBPACK_OTHER_STATE;
     if (!root || !state_ok || (!ckey && stages != 0x1u && stages != 0x3u && stages != 0x7u) || nvn_plat_flag("no_libpack", 0)) {
         // 计算侧对齐闸的拒查有界具名（程序键 + 原因）：库根在、ckey 非空、state_ok 假 = 非对齐 sbuf 拒查，

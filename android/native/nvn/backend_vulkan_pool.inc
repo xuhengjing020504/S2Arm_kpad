@@ -132,31 +132,50 @@ failed:
 // Samplers count against sampler limits but not maxPerStageResources.
 static const char *pool_pipeline_limit(const struct nvn_gpu_pipe_s *p, const nvn_gpu_pipe_desc *graphics) {
     const VkPhysicalDeviceLimits *l = &g.dev->properties.limits;
-    uint64_t images = 0, samplers = 0, stage_images[6] = {0}, stage_samplers[6] = {0}, resources[6] = {0};
+    uint64_t sampled = 0, samplers = 0, uniform = 0, storage = 0, images = 0;
+    uint64_t stage_sampled[6] = {0}, stage_samplers[6] = {0}, stage_uniform[6] = {0};
+    uint64_t stage_storage[6] = {0}, stage_images[6] = {0}, resources[6] = {0};
     for (uint32_t set = 0; set < p->nset; set++) {
         const struct dset_lay *layout = p->dlay[set];
-        if (!layout) return "pool layout missing";
+        if (!layout) return "pipeline descriptor layout missing";
         for (uint32_t i = 0; i < layout->nb; i++) {
             const struct dset_lb *b = &layout->b[i];
-            int image = b->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+            int sampled_image = b->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                                b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                                b->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
             int sampler = b->type == VK_DESCRIPTOR_TYPE_SAMPLER || b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            int resource = b->type != VK_DESCRIPTOR_TYPE_SAMPLER;
-            if (image) images += b->count;
+            int uniform_buffer = b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+            int storage_buffer = b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            int storage_image = b->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || b->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+            if (sampled_image) sampled += b->count;
             if (sampler) samplers += b->count;
+            if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) uniform += b->count;
+            if (storage_buffer) storage += b->count;
+            if (storage_image) images += b->count;
             for (int st = 0; st <= NVN_GPU_SH_CS; st++) if (b->stages & vk_shader_stage((nvn_gpu_stage)st)) {
-                if (image) stage_images[st] += b->count;
+                if (sampled_image) stage_sampled[st] += b->count;
                 if (sampler) stage_samplers[st] += b->count;
-                if (resource) resources[st] += b->count;
+                if (uniform_buffer) stage_uniform[st] += b->count;
+                if (storage_buffer) stage_storage[st] += b->count;
+                if (storage_image) stage_images[st] += b->count;
+                if (b->type != VK_DESCRIPTOR_TYPE_SAMPLER) resources[st] += b->count;
             }
         }
     }
     if (graphics) for (uint32_t i = 0; i < 8; i++) if (graphics->cfmt[i]) resources[NVN_GPU_SH_FS]++;
-    if (images > l->maxDescriptorSetSampledImages) return "本机 pool maxDescriptorSetSampledImages exceeded";
-    if (samplers > l->maxDescriptorSetSamplers) return "本机 pool maxDescriptorSetSamplers exceeded";
+    if (sampled > l->maxDescriptorSetSampledImages) return "本机 maxDescriptorSetSampledImages exceeded";
+    if (samplers > l->maxDescriptorSetSamplers) return "本机 maxDescriptorSetSamplers exceeded";
+    if (uniform > l->maxDescriptorSetUniformBuffers) return "本机 maxDescriptorSetUniformBuffers exceeded";
+    if (storage > l->maxDescriptorSetStorageBuffers) return "本机 maxDescriptorSetStorageBuffers exceeded";
+    if (images > l->maxDescriptorSetStorageImages) return "本机 maxDescriptorSetStorageImages exceeded";
+    // pipe_build already checks the pipeline-wide dynamic UBO limit when choosing the descriptor type.
     for (int st = 0; st <= NVN_GPU_SH_CS; st++) {
-        if (stage_images[st] > l->maxPerStageDescriptorSampledImages) return "本机 pool maxPerStageDescriptorSampledImages exceeded";
-        if (stage_samplers[st] > l->maxPerStageDescriptorSamplers) return "本机 pool maxPerStageDescriptorSamplers exceeded";
-        if (resources[st] > l->maxPerStageResources) return "本机 pool maxPerStageResources exceeded";
+        if (stage_sampled[st] > l->maxPerStageDescriptorSampledImages) return "本机 maxPerStageDescriptorSampledImages exceeded";
+        if (stage_samplers[st] > l->maxPerStageDescriptorSamplers) return "本机 maxPerStageDescriptorSamplers exceeded";
+        if (stage_uniform[st] > l->maxPerStageDescriptorUniformBuffers) return "本机 maxPerStageDescriptorUniformBuffers exceeded";
+        if (stage_storage[st] > l->maxPerStageDescriptorStorageBuffers) return "本机 maxPerStageDescriptorStorageBuffers exceeded";
+        if (stage_images[st] > l->maxPerStageDescriptorStorageImages) return "本机 maxPerStageDescriptorStorageImages exceeded";
+        if (resources[st] > l->maxPerStageResources) return "本机 maxPerStageResources exceeded";
     }
     return NULL;
 }
@@ -173,6 +192,8 @@ static const char *pool_pipeline_preflight(const struct nvn_gpu_pipe_s *p, const
     if (pool_shader_source(compute)) return pool_pipeline_limit(p, graphics);
     if (graphics) for (int st = 0; st < 5; st++)
         if (pool_shader_source(graphics->st[st].sh)) return pool_pipeline_limit(p, graphics);
+    for (uint32_t set = 0; set < p->nset; set++)
+        if (p->dlay[set]->nb > NVK_SMALL_LAYOUT_BINDINGS) return pool_pipeline_limit(p, graphics);
     return NULL;
 }
 
@@ -263,7 +284,8 @@ static inline uint64_t pool_key_mix2(uint32_t binding, uint64_t uid) {
 // 本笔哪些组带整池数组（mask），以及每组的键与第一张池快照（info[set]；组内同一池绑定被多个阶段共用只算一次）。
 static int pool_set_mask(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute, uint32_t *mask, struct pool_set_info *info) {
     *mask = 0; for (int s = 0; s < 4; s++) { info[s].k1 = info[s].k2 = 0; info[s].own = NULL; }
-    nvn_gpu_pool_table seen[4][32] = {{0}}; uint32_t bind[4][32] = {{0}}, n[4] = {0};
+    nvn_gpu_pool_table seen[4][NVK_MAX_LAYOUT_BINDINGS] = {{0}};
+    uint32_t bind[4][NVK_MAX_LAYOUT_BINDINGS] = {{0}}, n[4] = {0};
     for (int st = compute ? NVN_GPU_SH_CS : 0; st < (compute ? NVN_GPU_SH_CS + 1 : 5); st++) {
         for (uint32_t i = 0; i < 64; i++) {
             nvn_gpu_pool_table t = c->pool_binds[st][i]; if (!t) continue;
@@ -275,7 +297,7 @@ static int pool_set_mask(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p
             }
             uint32_t k = 0; while (k < n[e->set] && bind[e->set][k] != e->binding) k++;
             if (k == n[e->set]) {
-                if (k == 32) { set_sticky(c, NVN_GPU_E_LAYOUT, "too many pool bindings"); return 0; }
+                if (k == NVK_MAX_LAYOUT_BINDINGS) { set_sticky(c, NVN_GPU_E_LAYOUT, "too many pool bindings"); return 0; }
                 bind[e->set][k] = e->binding; seen[e->set][k] = t; n[e->set]++;
                 info[e->set].k1 += pool_key_mix1(e->binding, t->uid); info[e->set].k2 += pool_key_mix2(e->binding, t->uid);
                 if (!info[e->set].own) info[e->set].own = t;

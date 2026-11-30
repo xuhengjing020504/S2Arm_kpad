@@ -197,6 +197,15 @@ static void treg_drop_view(treg_t *r) {
 void nvn_be_set_tex_pool_n(int n) { pthread_mutex_lock(&g_rmu); g_tpool_n = n; pthread_mutex_unlock(&g_rmu); }
 void nvn_be_reg_tex(int id, const tex_t *t, const view_t *v) {
     if (id < 0 || id >= (1 << 20) || !t) return;
+    // Tegra 贴图描述符的最大级止于贴图末级（deko3d 与 Metal tex_by_id_ptr）。
+    // 在登记时收窄上界，采样视图和存储图像都保留原基准级。
+    const uint32_t levels = t->d.levels ? t->d.levels : 1;
+    view_t bounded;
+    if (v && v->set_levels && v->base_level < levels && v->nlevels > levels - v->base_level) {
+        bounded = *v;
+        bounded.nlevels = (uint8_t)(levels - v->base_level);
+        v = &bounded;
+    }
     pthread_mutex_lock(&g_rmu);
     if (id >= g_ntreg) { int n = id + 1024;
 #ifdef S2A_TEST_TREG_SCRUB

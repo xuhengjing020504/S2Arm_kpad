@@ -111,13 +111,41 @@ static void draw_mask(uint32_t mask) {
     rp_S.chmask.mask=mask;rp_pso_dirty=1;
     p_draw dr={0};dr.prim=4;dr.count=3;dr.instances=1;rp_draw(active,&dr,NULL,&dr);
 }
+enum { DEPTH_COMPARE_CHANGE = 7, STENCIL_COMPARE_CHANGE, CASE_COUNT };
+
+static void draw_compare_change(int which, int width, int height) {
+    ds_st state = rp_S.ds;
+    state.dt = which == DEPTH_COMPARE_CHANGE;
+    state.dw = 0;
+    state.df = NVN_DEPTH_FUNC_ALWAYS;
+    state.st = which == STENCIL_COMPARE_CHANGE;
+    state.sf_f = state.sf_b = NVN_STENCIL_FUNC_ALWAYS;
+    p_bind_state bind = {.kind = 5};
+    p_draw draw = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3, .instances = 1};
+    p_scissor scissor = {0, 0, width / 2, height};
+
+    memcpy(bind.bytes, &state, sizeof state);
+    REQUIRE(rp_state_op(OP_BIND_STATE, &bind, sizeof bind));
+    REQUIRE(rp_state_op(OP_SCISSOR, &scissor, sizeof scissor));
+    rp_draw(active, &draw, NULL, &draw);
+
+    // Change only the fixed comparison. The dynamic scissor keeps the two draws observable separately.
+    if (which == DEPTH_COMPARE_CHANGE) state.df = NVN_DEPTH_FUNC_NEVER;
+    else state.sf_f = state.sf_b = NVN_STENCIL_FUNC_NEVER;
+    scissor.x = width / 2;
+    memcpy(bind.bytes, &state, sizeof state);
+    REQUIRE(rp_state_op(OP_BIND_STATE, &bind, sizeof bind));
+    REQUIRE(rp_state_op(OP_SCISSOR, &scissor, sizeof scissor));
+    rp_draw(active, &draw, NULL, &draw);
+}
+
 static unsigned attached(unsigned p) {
     REQUIRE(p<npass);unsigned mask=0;for(unsigned i=0;i<8;i++)if(passes[p].color[i].view)mask|=1u<<i;return mask;
 }
 static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
     enum {W=64,H=36,BYTES=W*H*4};
     nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="replay-zero-mask";GPU(nvn_gpu_open(&od,&err));
-    const int side_effect=which>=5,depth=which==6;
+    const int side_effect=which==5||which==6,depth=which>=6;
     nvn_gpu_caps caps;nvn_gpu_caps_get(&caps);
     REQUIRE(!(caps.caps & NVN_GPU_CAP_NO_ATTACH_PASS)); // production capability, never overridden by this fixture
     if(side_effect)REQUIRE(caps.atomic_stages & (1u<<NVN_GPU_SH_FS));
@@ -164,6 +192,9 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
         draw_mask(0xf);clear_color(1,2,0,1,0);draw_mask(0xf);expected_draws=2;expected_passes=3;expected[1][1]=255;break;
     case 4:
         target.color[1]=&textures[0];rp_pass_set_rt(active,&target);draw_mask(0xf0);expected[0][0]=0;expected[0][1]=255;break;
+    case DEPTH_COMPARE_CHANGE:
+    case STENCIL_COMPARE_CHANGE:
+        draw_compare_change(which,W,H);expected_draws=2;expected[1][1]=255;expected[1][2]=0;break;
     default:
         draw_mask(0);expected[0][0]=0;expected[0][2]=255;break;
     }
@@ -179,7 +210,11 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
     for(int i=0;i<2;i++)nvn_gpu_copy_tex_buf(active,images[i],0,0,NULL,readback,(uint64_t)i*BYTES,W*4,BYTES);
     GPU(nvn_gpu_cmd_commit(active,1,done,NULL,&err));GPU(nvn_gpu_fence_wait(1,5000000000ull,&err));completed=1;
     const uint8_t *bytes=nvn_gpu_buf_cpu(readback);unsigned bad=0;
-    for(unsigned i=0;i<2;i++)for(unsigned p=0;p<W*H;p++)if(memcmp(bytes+i*BYTES+p*4,expected[i],4))bad++;
+    const uint8_t clear[4] = {0, 0, 255, 255};
+    for (unsigned i = 0; i < 2; i++) for (unsigned p = 0; p < W*H; p++) {
+        const uint8_t *color = which >= DEPTH_COMPARE_CHANGE && p % W >= W / 2 ? clear : expected[i];
+        if (memcmp(bytes + i*BYTES + p*4, color, 4)) bad++;
+    }
     for(unsigned i=BYTES*2;i<sizeof sentinel;i++)if(bytes[i]!=0xa5)bad++;
     uint32_t fragments=0;
     if(side_effect){memcpy(&fragments,(const uint8_t*)nvn_gpu_buf_cpu(mirror)+mirror_off,4);REQUIRE(fragments==W*H);rp_buf_gpu_write_land(write_key,write_id,0);write_id=0;}
@@ -194,7 +229,7 @@ int main(int argc,char **argv) {
     dq_mode=atoi(argv[2]);REQUIRE(dq_mode==0||dq_mode==1);
     struct s2a_vk_device device;char why[256];
     if(s2a_vk_device_create(&device,why,sizeof why)){fprintf(stderr,"%s\n",why);return 2;}
-    for(int c=0;c<7;c++)run_case(&device,argv[1],c);
+    for(int c=0;c<CASE_COUNT;c++)run_case(&device,argv[1],c);
     uint64_t records=nvn_vk_dbg_dq_recs();REQUIRE(dq_mode?records>0:records==0);
     REQUIRE(!s2a_vk_device_destroy(&device,1));
     printf("zero-mask cases=%u pixel-failures=%u dq-records=%llu\n",cases,failures,(unsigned long long)records);

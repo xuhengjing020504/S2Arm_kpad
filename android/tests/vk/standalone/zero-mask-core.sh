@@ -30,7 +30,7 @@ for dq in 0 1; do
     rc=${PIPESTATUS[0]}
     set -e
     if [ "$rc" -ne 0 ] || grep -qE 'Validation Error|VUID-' "$out/dq$dq.log" ||
-       ! grep -q 'zero-mask cases=7 pixel-failures=0' "$out/dq$dq.log"; then
+       ! grep -q 'zero-mask cases=9 pixel-failures=0' "$out/dq$dq.log"; then
         echo "【红】zero-mask DQ=$dq rc=$rc or validation failure" >&2; exit 1
     fi
 done

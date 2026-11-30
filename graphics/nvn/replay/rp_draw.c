@@ -2317,11 +2317,10 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     g_pipe_set = 0;   // 换管线会把两个阶段都立脏，绑定状态变没变要在那之前取
     // 命令对象的地址可被新段复用，新段必须重新绑定管线。
     const uint64_t seg_serial = rp_seg_serial();
-    if (rp_pso_dirty || !g_pipe || g_pipe_cmd != c || g_pipe_seg != seg_serial) {
-        // 配方有没有可能变：只有状态真的变了（或本 cmd 还没取过管线）才值得记预热清单。换 cmd 时
-        // g_pipe 会重取一次，但配方与上一笔相同——每次都记的话真机每帧 130 次配方序列化 + 散列，
-        // 「开通道与取管线」会多 1 毫秒左右（旧包基线 4.35、预热包 5.3–6.05 就是这笔）。
-        const int recipe_new = rp_pso_dirty || !g_pipe;
+    // 深度/模板比较与操作是管线状态。即使延续同一渲染通道，下一笔也要采用新状态。
+    const int recipe_new = rp_pso_dirty || rp_dss_dirty || !g_pipe;
+    if (recipe_new || g_pipe_cmd != c || g_pipe_seg != seg_serial) {
+        // 新段会重取管线。预热清单只记状态可能变化的配方，避免每段重复序列化和散列。
         nvn_gpu_pipe_desc pd = replay_pipe_desc(rt, prim, quads, zattr, zstream, &decoded, clip_neg1,
                                                 color_write_mask, 0, rec);
         g_ms_off = pd.samples > 1 && !pd.ms.enable;
